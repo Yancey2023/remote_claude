@@ -48,11 +48,14 @@ max_retry_delay_secs = 60
 |---|---|---|
 | `server_url` | `SERVER_URL` | `ws://127.0.0.1:8080/ws/client` |
 | `client_token` | `CLIENT_TOKEN` | 首次启动时交互输入 |
-| `device_name` | `DEVICE_NAME` | 主机名 |
+| `device_name` | `DEVICE_NAME` | 首次启动时先交互输入设备名 |
+| `device_id` | 无 | 自动生成 UUID 并保存，无需手动输入 |
 | `client_version` | `CLIENT_VERSION` | `0.1.0` |
 | `max_retry_delay_secs` | `MAX_RETRY_DELAY_SECS` | `60` |
 
-缺少客户端令牌时，程序会交互式提示并保存。Windows 下 `.cmd`、`.bat` 或无扩展名命令会通过 `cmd.exe /D /C` 启动。
+首次启动未预设配置时，依次输入 **设备名 → 客户端令牌**。空输入会要求重新输入；设备 ID 自动生成，无需另填设备号。设备名、令牌和设备 ID 会保存到配置文件，后续启动不再重复询问。已有配置或环境变量提供的非空字段会直接使用，仅提示缺失项；空白设备名或令牌视为缺失。
+
+Windows 下 `.cmd`、`.bat` 或无扩展名命令会通过 `cmd.exe /D /C` 启动。
 
 ## Web 前端
 

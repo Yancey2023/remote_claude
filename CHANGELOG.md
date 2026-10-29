@@ -14,6 +14,7 @@
 
 ### Bug Fixes
 
+- Make first-run client setup reliably prompt for device name before client token, retry blank input, and preserve saved credentials and generated device IDs on subsequent launches.
 - Allow anonymous client downloads and download metadata for installation on new devices; keep device, session, and token APIs authenticated.
 - Add copyable download-and-launch commands for PowerShell and Linux/macOS shells using the current deployment URL.
 - Reject nested paths, unsafe filenames, and symbolic links in public file downloads.
