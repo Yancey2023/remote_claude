@@ -147,22 +147,47 @@ impl Config {
     }
 
     fn load_file(path: &PathBuf) -> ConfigFile {
-        if path.exists() {
-            std::fs::read_to_string(path)
-                .ok()
-                .and_then(|content| toml::from_str(&content).ok())
-                .unwrap_or_default()
-        } else {
-            ConfigFile::default()
+        match std::fs::read_to_string(path) {
+            Ok(content) => toml::from_str(&content)
+                .unwrap_or_else(|_| panic!("invalid server configuration: {}", path.display())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => ConfigFile::default(),
+            Err(error) => panic!(
+                "cannot read server configuration {}: {error}",
+                path.display()
+            ),
         }
     }
 
     fn save_file(path: &PathBuf, config: &ConfigFile) {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let content = toml::to_string_pretty(config).expect("failed to serialize config");
-        let _ = std::fs::write(path, content);
+        use std::io::Write;
+        let save = || -> std::io::Result<()> {
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(std::path::Path::new("."));
+            std::fs::create_dir_all(parent)?;
+            let mut file = tempfile::NamedTempFile::new_in(parent)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                file.as_file()
+                    .set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            }
+            file.write_all(
+                toml::to_string_pretty(config)
+                    .map_err(std::io::Error::other)?
+                    .as_bytes(),
+            )?;
+            file.as_file().sync_all()?;
+            file.persist(path).map_err(|e| e.error)?;
+            Ok(())
+        };
+        save().unwrap_or_else(|error| {
+            panic!(
+                "cannot persist server configuration {}: {error}",
+                path.display()
+            )
+        });
     }
 
     /// Auto-generate a random jwt_secret if the current one is empty.
@@ -199,9 +224,7 @@ impl From<ConfigFile> for Config {
             heartbeat_interval_secs: f.heartbeat_interval_secs.unwrap_or(15),
             heartbeat_timeout_secs: f.heartbeat_timeout_secs.unwrap_or(30),
             allowed_origin: f.allowed_origin.unwrap_or_default(),
-            downloads_dir: f
-                .downloads_dir
-                .unwrap_or_else(|| "./downloads".into()),
+            downloads_dir: f.downloads_dir.unwrap_or_else(|| "./downloads".into()),
         }
     }
 }

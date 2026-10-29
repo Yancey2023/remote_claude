@@ -4,8 +4,7 @@ use std::io::{Read, Write};
 #[cfg(target_os = "windows")]
 use std::path::Path;
 use std::sync::{mpsc, Arc, Mutex};
-use tokio::sync::mpsc::UnboundedSender;
-use tracing::{info, warn};
+use tokio::sync::mpsc::Sender;
 
 const MAX_CONCURRENT_SESSIONS: usize = 16;
 
@@ -122,302 +121,231 @@ fn resolve_binary(name: &str) -> String {
     name.to_string()
 }
 
+#[derive(Debug, Clone)]
+pub struct PtyOutput {
+    pub session_id: String,
+    pub chunk: String,
+    pub data: Vec<u8>,
+    pub done: bool,
+}
+
+enum Control {
+    Input(String),
+    Resize(PtySize),
+    Stop,
+}
+struct PtyHandle {
+    control: mpsc::SyncSender<Control>,
+    killer: Box<dyn ChildKiller + Send>,
+}
+#[derive(Clone)]
 pub struct PtySessionManager {
     sessions: Arc<Mutex<HashMap<String, PtyHandle>>>,
+    known: Arc<Mutex<std::collections::HashSet<String>>>,
+    workers: Arc<Mutex<Vec<std::thread::JoinHandle<()>>>>,
 }
-
-struct PtyHandle {
-    input_tx: mpsc::SyncSender<String>,
-    resize_tx: mpsc::SyncSender<PtySize>,
-    child_killer: Arc<Mutex<Option<Box<dyn ChildKiller + Send>>>>,
-}
-
 impl PtySessionManager {
     pub fn new() -> Self {
         Self {
-            sessions: Arc::new(Mutex::new(HashMap::new())),
+            sessions: Default::default(),
+            known: Default::default(),
+            workers: Default::default(),
         }
     }
-
-    pub fn has_session(&self, session_id: &str) -> bool {
-        self.sessions.lock().unwrap().contains_key(session_id)
+    pub fn has_session(&self, id: &str) -> bool {
+        self.sessions.lock().unwrap().contains_key(id)
     }
-
-    /// Spawn interactive `claude` in a PTY for the given session.
-    /// The handle (input channel) is stored synchronously before the thread starts,
-    /// so `write_input` works immediately after this returns.
+    pub fn session_ids(&self) -> Vec<String> {
+        self.known.lock().unwrap().iter().cloned().collect()
+    }
+    pub fn acknowledge_exit(&self, id: &str) {
+        self.known.lock().unwrap().remove(id);
+    }
     pub fn spawn(
         &self,
-        session_id: &str,
-        claude_binary: &str,
+        id: &str,
+        program: &str,
         extra_args: Vec<String>,
-        result_tx: UnboundedSender<(String, String, bool)>,
+        output: Sender<PtyOutput>,
         cwd: Option<&str>,
     ) -> Result<(), String> {
-        // Cap concurrent sessions to bound OS thread usage (4 threads per session)
-        {
-            let sessions = self.sessions.lock().unwrap();
-            if sessions.len() >= MAX_CONCURRENT_SESSIONS {
-                return Err(format!("max concurrent sessions ({}) reached", MAX_CONCURRENT_SESSIONS));
-            }
+        let mut sessions = self.sessions.lock().unwrap();
+        if sessions.contains_key(id) {
+            return Ok(());
         }
-
-        let sid = session_id.to_string();
-        let launch = resolve_launch_command(claude_binary)?;
-        let launch_label = sanitize_spawn_value(claude_binary)
-            .unwrap_or_else(|| claude_binary.to_string());
-        let cwd_owned = cwd.and_then(sanitize_spawn_value);
-
-        let (input_tx, input_rx) = mpsc::sync_channel::<String>(256);
-        let (resize_tx, resize_rx) = mpsc::sync_channel::<PtySize>(64);
-        let child_killer: Arc<Mutex<Option<Box<dyn ChildKiller + Send>>>> = Arc::new(Mutex::new(None));
-
-        // Store handle synchronously so write_input works immediately.
-        // Clone input_tx for the handle, then drop the original so the channel
-        // closes as soon as the session handle is removed (unblocking the writer).
-        let handle_input_tx = input_tx.clone();
-        {
-            let mut sessions = self.sessions.lock().unwrap();
-            sessions.insert(
-                sid.clone(),
-                PtyHandle {
-                    input_tx: handle_input_tx,
-                    resize_tx: resize_tx.clone(),
-                    child_killer: child_killer.clone(),
-                },
-            );
+        if sessions.len() >= MAX_CONCURRENT_SESSIONS {
+            return Err("too many PTY sessions".into());
         }
-        drop(input_tx);
-
-        let sessions = self.sessions.clone();
-        let sid_output = sid.clone();
-        let extra_args = extra_args; // move into closure
-
-        std::thread::spawn(move || {
-            let pty_system = native_pty_system();
-            let size = PtySize {
+        let launch = resolve_launch_command(program)?;
+        let pair = native_pty_system()
+            .openpty(PtySize {
                 rows: 24,
                 cols: 80,
                 pixel_width: 0,
                 pixel_height: 0,
-            };
-
-            let pair = match pty_system.openpty(size) {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = result_tx.send((
-                        sid_output.clone(),
-                        format!("\r\n\x1b[1;31mPTY open error: {}\x1b[0m\r\n", e),
-                        true,
-                    ));
-                    sessions.lock().unwrap().remove(&sid_output);
-                    return;
-                }
-            };
-
-            let mut cmd = CommandBuilder::new(&launch.program);
-            for arg in &launch.args {
-                cmd.arg(arg);
+            })
+            .map_err(|e| e.to_string())?;
+        let mut command = CommandBuilder::new(&launch.program);
+        for arg in launch.args.into_iter().chain(extra_args) {
+            command.arg(arg);
+        }
+        if let Some(cwd) = cwd.and_then(sanitize_spawn_value) {
+            command.cwd(cwd);
+        }
+        let mut child = pair
+            .slave
+            .spawn_command(command)
+            .map_err(|e| e.to_string())?;
+        drop(pair.slave);
+        let setup = (|| {
+            let reader = pair.master.try_clone_reader().map_err(|e| e.to_string())?;
+            let writer = pair.master.take_writer().map_err(|e| e.to_string())?;
+            Ok::<_, String>((reader, writer))
+        })();
+        let (mut reader, mut writer) = match setup {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
             }
-            for arg in &extra_args {
-                cmd.arg(arg);
-            }
-            if let Some(ref dir) = cwd_owned {
-                cmd.cwd(dir);
-            }
-            let mut child = match pair.slave.spawn_command(cmd) {
-                Ok(c) => c,
-                Err(e) => {
-                    let _ = result_tx.send((
-                        sid_output.clone(),
-                        format!("\r\n\x1b[1;31mCannot start {}: {}\x1b[0m\r\n", launch_label, e),
-                        true,
-                    ));
-                    sessions.lock().unwrap().remove(&sid_output);
-                    return;
-                }
-            };
-
-            let master: Box<dyn MasterPty + Send> = pair.master;
-
-            let mut reader = match master.try_clone_reader() {
-                Ok(r) => r,
-                Err(e) => {
-                    let _ = result_tx.send((
-                        sid_output.clone(),
-                        format!("\r\n\x1b[1;31mPTY reader error: {}\x1b[0m\r\n", e),
-                        true,
-                    ));
-                    sessions.lock().unwrap().remove(&sid_output);
-                    return;
-                }
-            };
-
-            let mut writer = match master.take_writer() {
-                Ok(w) => w,
-                Err(e) => {
-                    let _ = result_tx.send((
-                        sid_output.clone(),
-                        format!("\r\n\x1b[1;31mPTY writer error: {}\x1b[0m\r\n", e),
-                        true,
-                    ));
-                    sessions.lock().unwrap().remove(&sid_output);
-                    return;
-                }
-            };
-
-            // Resize worker: applies terminal size updates to PTY.
-            let sid_resize = sid_output.clone();
-            std::thread::spawn(move || {
-                for new_size in resize_rx {
-                    if let Err(e) = master.resize(new_size) {
-                        warn!(
-                            session_id = %sid_resize,
-                            cols = new_size.cols,
-                            rows = new_size.rows,
-                            error = %e,
-                            "PTY resize failed"
-                        );
-                    }
-                }
-            });
-
-            // Set the child_killer now that the process is running
-            *child_killer.lock().unwrap() = Some(child.clone_killer());
-
-            info!(session_id = %sid_output, "PTY session started");
-
-            // Spawn child-watcher thread that waits for the child to exit.
-            // This is essential on Windows where ConPTY may never signal
-            // EOF/error through the reader when the PTY child terminates.
-            let sid_watch = sid_output.clone();
-            let tx_watch = result_tx.clone();
-            let sessions_watch = sessions.clone();
-            std::thread::spawn(move || {
-                if let Err(e) = child.wait() {
-                    warn!(session_id = %sid_watch, error = %e, "waiting for PTY child failed");
-                }
-                info!(session_id = %sid_watch, "PTY child process exited via watcher");
-                // Remove session handle (unblocks writer loop) and signal done.
-                sessions_watch.lock().unwrap().remove(&sid_watch);
-                let _ = tx_watch.send((sid_watch.clone(), String::new(), true));
-            });
-
-            // Spawn stdout reader thread
-            let sid_read = sid_output.clone();
-            let tx_read = result_tx.clone();
-            let sessions_read = sessions.clone();
-            std::thread::spawn(move || {
-                let mut buf = [0u8; 4096];
-                loop {
-                    match reader.read(&mut buf) {
-                        Ok(0) => {
-                            // PTY child exited (e.g. /exit) — signal done and remove
-                            // the session handle so the writer loop unblocks too.
-                            let _ = tx_read.send((sid_read.clone(), String::new(), true));
-                            sessions_read.lock().unwrap().remove(&sid_read);
-                            break;
-                        }
-                        Ok(n) => {
-                            let chunk = String::from_utf8_lossy(&buf[..n]).to_string();
-                            if tx_read.send((sid_read.clone(), chunk, false)).is_err() {
-                                break;
-                            }
-                        }
-                        Err(e) => {
-                            // PTY child process likely exited (e.g. ConPTY returns
-                            // ERROR_BROKEN_PIPE on Windows, not Ok(0)). Treat as done
-                            // and remove the session handle to unblock the writer loop.
-                            let _ = tx_read.send((
-                                sid_read.clone(),
-                                format!("\r\n\x1b[1;31m[PTY read error: {}]\x1b[0m\r\n", e),
-                                true,
-                            ));
-                            sessions_read.lock().unwrap().remove(&sid_read);
+        };
+        let master: Arc<Mutex<Option<Box<dyn MasterPty + Send>>>> =
+            Arc::new(Mutex::new(Some(pair.master)));
+        let (control_tx, control_rx) = mpsc::sync_channel(256);
+        sessions.insert(
+            id.into(),
+            PtyHandle {
+                control: control_tx.clone(),
+                killer: child.clone_killer(),
+            },
+        );
+        self.known.lock().unwrap().insert(id.into());
+        drop(sessions);
+        let master_write = master.clone();
+        let writer_thread = std::thread::spawn(move || {
+            while let Ok(control) = control_rx.recv() {
+                match control {
+                    Control::Input(data) => {
+                        if writer
+                            .write_all(data.as_bytes())
+                            .and_then(|_| writer.flush())
+                            .is_err()
+                        {
                             break;
                         }
                     }
+                    Control::Resize(size) => {
+                        if let Some(pty) = master_write.lock().unwrap().as_ref() {
+                            let _ = pty.resize(size);
+                        }
+                    }
+                    Control::Stop => break,
                 }
-            });
-
-            // Main writer loop: stdin → PTY
-            for data in input_rx {
-                if writer.write_all(data.as_bytes()).is_err() {
-                    break;
-                }
-                let _ = writer.flush();
             }
-
-            // Cleanup
-            info!(session_id = %sid_output, "PTY session writer loop ended");
-            // Child already waited for by watcher thread.
-
-            sessions.lock().unwrap().remove(&sid_output);
-            let _ = result_tx.send((sid_output, String::new(), true));
         });
-
-        Ok(())
-    }
-
-    /// Write raw data to the PTY stdin for an active session.
-    pub fn write_input(&self, session_id: &str, data: &str) {
-        let sessions = self.sessions.lock().unwrap();
-        if let Some(handle) = sessions.get(session_id) {
-            if handle.input_tx.try_send(data.to_string()).is_err() {
-                warn!(session_id = %session_id, "PTY input channel full or closed");
+        let watcher_thread = std::thread::spawn(move || {
+            let _ = child.wait();
+            // Closing ConPTY after child exit releases readers on Windows. Only
+            // the reader publishes done, after all bytes preceding EOF.
+            master.lock().unwrap().take();
+            let _ = control_tx.send(Control::Stop);
+        });
+        let id = id.to_owned();
+        let manager = self.clone();
+        let reader_thread = std::thread::spawn(move || {
+            let mut decoder = crate::decoder::Utf8Decoder::default();
+            let mut buffer = [0u8; 4096];
+            loop {
+                match reader.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let event = PtyOutput {
+                            session_id: id.clone(),
+                            chunk: decoder.push(&buffer[..n], false),
+                            data: buffer[..n].to_vec(),
+                            done: false,
+                        };
+                        if output.blocking_send(event).is_err() {
+                            manager.kill(&id);
+                            return;
+                        }
+                    }
+                }
+            }
+            manager.kill(&id);
+            let _ = output.blocking_send(PtyOutput {
+                session_id: id,
+                chunk: decoder.push(&[], true),
+                data: Vec::new(),
+                done: true,
+            });
+        });
+        let mut workers = self.workers.lock().unwrap();
+        let mut pending = Vec::new();
+        for handle in workers.drain(..) {
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                pending.push(handle);
             }
         }
+        pending.extend([writer_thread, watcher_thread, reader_thread]);
+        *workers = pending;
+        Ok(())
     }
-
-    pub fn resize(&self, session_id: &str, cols: u16, rows: u16) {
-        let resize_tx = {
-            let sessions = self.sessions.lock().unwrap();
-            sessions.get(session_id).map(|h| h.resize_tx.clone())
-        };
-
-        if let Some(tx) = resize_tx {
-            let size = PtySize {
+    pub fn write_input(&self, id: &str, data: &str) -> Result<(), String> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(id)
+            .map(|h| h.control.clone())
+            .ok_or("session not running")?;
+        tx.try_send(Control::Input(data.into()))
+            .map_err(|_| "terminal input queue full or closed".into())
+    }
+    pub fn resize(&self, id: &str, cols: u16, rows: u16) {
+        if let Some(handle) = self.sessions.lock().unwrap().get(id) {
+            let _ = handle.control.try_send(Control::Resize(PtySize {
                 cols: cols.max(1),
                 rows: rows.max(1),
                 pixel_width: 0,
                 pixel_height: 0,
-            };
-            if tx.try_send(size).is_err() {
-                // Resize events are ephemeral; dropping stale ones is fine under backpressure
-            }
+            }));
         }
     }
-
-    /// Kill a specific PTY session.
-    pub fn kill(&self, session_id: &str) {
-        let mut sessions = self.sessions.lock().unwrap();
-        if let Some(handle) = sessions.remove(session_id) {
-            info!(session_id = %session_id, "killing PTY session");
-            if let Some(mut killer) = handle.child_killer.lock().unwrap().take() {
-                let _ = killer.kill();
-            }
+    pub fn kill(&self, id: &str) {
+        if let Some(mut handle) = self.sessions.lock().unwrap().remove(id) {
+            let _ = handle.killer.kill();
         }
     }
-
-    /// Kill all active PTY sessions (on WS disconnect).
     pub fn kill_all(&self) {
-        let mut sessions = self.sessions.lock().unwrap();
-        for (sid, handle) in sessions.drain() {
-            info!(session_id = %sid, "killing PTY session");
-            if let Some(mut killer) = handle.child_killer.lock().unwrap().take() {
-                let _ = killer.kill();
-            }
+        let ids: Vec<_> = self.sessions.lock().unwrap().keys().cloned().collect();
+        for id in ids {
+            self.kill(&id);
+        }
+    }
+    pub fn join(&self) {
+        let handles: Vec<_> = self.workers.lock().unwrap().drain(..).collect();
+        for handle in handles {
+            let _ = handle.join();
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn test_sanitize_spawn_value() {
-        assert_eq!(sanitize_spawn_value("  claude  "), Some("claude".to_string()));
+        assert_eq!(
+            sanitize_spawn_value("  claude  "),
+            Some("claude".to_string())
+        );
         assert_eq!(
             sanitize_spawn_value(" \0C:\\tools\\claude\0 "),
             Some("C:\\tools\\claude".to_string())
@@ -461,5 +389,54 @@ mod tests {
         assert!(launch.program.eq_ignore_ascii_case("cmd.exe"));
         assert_eq!(launch.args[0], "/D");
         assert_eq!(launch.args[1], "/C");
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    #[tokio::test]
+    async fn real_pty_delivers_output_before_exactly_one_eof() {
+        let manager = PtySessionManager::new();
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        #[cfg(windows)]
+        let (program, args) = (
+            "cmd.exe",
+            vec!["/D".into(), "/C".into(), "echo PTY_LIFECYCLE_MARKER".into()],
+        );
+        #[cfg(not(windows))]
+        let (program, args) = (
+            "/bin/sh",
+            vec!["-c".into(), "printf PTY_LIFECYCLE_MARKER".into()],
+        );
+        let start = manager.clone();
+        tokio::task::spawn_blocking(move || start.spawn("fixture", program, args, tx, None))
+            .await
+            .unwrap()
+            .unwrap();
+        let mut text = String::new();
+        let mut done = 0;
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while let Some(output) = rx.recv().await {
+                text.push_str(&output.chunk);
+                #[cfg(windows)]
+                if text.contains("\x1b[6n") {
+                    let _ = manager.write_input("fixture", "\x1b[1;1R");
+                }
+                if output.done {
+                    done += 1;
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("PTY workers did not finish; output={text:?}"));
+        assert!(text.contains("PTY_LIFECYCLE_MARKER"), "{text:?}");
+        assert_eq!(done, 1);
+        assert!(!manager.has_session("fixture"));
+        assert!(manager.session_ids().contains(&"fixture".to_owned()));
+        manager.acknowledge_exit("fixture");
+        tokio::task::spawn_blocking(move || manager.join())
+            .await
+            .unwrap();
     }
 }

@@ -1,0 +1,7 @@
+/target/
+node_modules/
+apps/web/dist/
+apps/web/test-results/
+apps/web/playwright-report/
+package/shared-types/src/generated.ts
+.github/workflows/release.yml

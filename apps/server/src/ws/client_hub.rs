@@ -4,21 +4,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 use tokio::sync::{mpsc, RwLock};
-use tokio::time::{timeout, Instant};
+use tokio::time::Instant;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
 use crate::api::rate_limit::LoginRateLimiter;
 use crate::config::Config;
-use crate::models::Device;
 use crate::store::SqliteStore;
 
 use super::web_hub::WebHub;
 
 /// Maximum age for pending directory listing requests before cleanup (30 seconds)
-const DIR_LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 #[derive(Clone)]
 pub struct ClientHub {
@@ -26,6 +24,7 @@ pub struct ClientHub {
     /// so keeping them behind one lock makes lookups/removals atomic and avoids
     /// lock-ordering deadlocks between the two maps.
     inner: Arc<RwLock<HubInner>>,
+    pub(crate) lifecycle: Arc<tokio::sync::Mutex<()>>,
 }
 
 #[derive(Default)]
@@ -44,6 +43,7 @@ pub struct OnlineDeviceEntry {
     /// unregistration conditional so a stale connection's cleanup can never
     /// remove a newer connection that has already taken over.
     pub connection_id: String,
+    pub cancel: tokio_util::sync::CancellationToken,
     #[allow(dead_code)]
     pub name: String,
     #[allow(dead_code)]
@@ -56,6 +56,7 @@ impl ClientHub {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(RwLock::new(HubInner::default())),
+            lifecycle: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 
@@ -74,6 +75,7 @@ impl ClientHub {
             id: id.clone(),
             token: token_owned.clone(),
             connection_id: connection_id.clone(),
+            cancel: tokio_util::sync::CancellationToken::new(),
             name: name.to_string(),
             version: version.to_string(),
             tx,
@@ -127,6 +129,7 @@ impl ClientHub {
         let mut inner = self.inner.write().await;
         let entry = inner.connections.get(device_id)?;
         let token = entry.token.clone();
+        entry.cancel.cancel();
         // Use try_send so a blocked receiver can never stall the hub lock; the
         // connection will be reaped by heartbeat timeout otherwise.
         let _ = entry.tx.try_send("__kick__".to_string());
@@ -147,7 +150,13 @@ impl ClientHub {
     }
 
     pub async fn list_online(&self) -> Vec<OnlineDeviceEntry> {
-        self.inner.read().await.connections.values().cloned().collect()
+        self.inner
+            .read()
+            .await
+            .connections
+            .values()
+            .cloned()
+            .collect()
     }
 
     pub async fn is_device_online(&self, device_id: &str) -> bool {
@@ -155,14 +164,17 @@ impl ClientHub {
     }
 
     pub async fn send_to_device(&self, device_id: &str, msg: &str) -> Result<(), String> {
-        let entry = self.get_by_device_id(device_id)
+        let entry = self
+            .get_by_device_id(device_id)
             .await
             .ok_or_else(|| "device offline".to_string())?;
-        entry
-            .tx
-            .send(msg.to_string())
-            .await
-            .map_err(|_| "device channel closed".to_string())
+        match tokio::time::timeout(Duration::from_secs(2), entry.tx.send(msg.to_owned())).await {
+            Ok(Ok(())) => Ok(()),
+            _ => {
+                entry.cancel.cancel();
+                Err("device channel unavailable".into())
+            }
+        }
     }
 }
 
@@ -176,18 +188,21 @@ pub async fn handle_client_ws(
     config: Config,
     register_rate_limiter: Arc<LoginRateLimiter>,
     client_ip: IpAddr,
-    pending_dir_requests: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    pending_dir_requests: super::requests::RequestBroker,
+    shutdown: tokio_util::sync::CancellationToken,
 ) {
+    let connected_at = std::time::Instant::now();
     let (mut ws_sender, mut ws_receiver) = ws.split();
 
     // Wait for register message
-    let (token, name, version, device_id) = match receive_register(&mut ws_receiver).await {
-        Some(t) => t,
-        None => {
-            warn!("client disconnected before registration");
-            return;
-        }
-    };
+    let (token, name, version, device_id, protocol_version) =
+        match receive_register(&mut ws_receiver).await {
+            Some(t) => t,
+            None => {
+                warn!("client disconnected before registration");
+                return;
+            }
+        };
 
     // Rate limit registration attempts per IP
     if !register_rate_limiter.check_and_record(client_ip) {
@@ -196,38 +211,24 @@ pub async fn handle_client_ws(
             "type": "error",
             "payload": { "code": "ERR_RATE_LIMITED", "message": "too many registration attempts" }
         });
-        let _ = ws_sender.send(Message::Text(err.to_string().into())).await;
-        let _ = ws_sender.close().await;
+        let _ = crate::ws::send(&mut ws_sender, Message::Text(err.to_string().into())).await;
+        let _ = crate::ws::send(&mut ws_sender, Message::Close(None)).await;
         return;
     }
 
-    // Validate registration token against database
-    let client_token = match store.get_client_token(&token).await {
-        Some(t) => {
-            // If token is already bound to a device_id, verify it matches the connecting device.
-            // This prevents token reuse on a different device.
-            if let Some(ref bound_device_id) = t.device_id {
-                if bound_device_id != &device_id {
-                    warn!(token = %token, expected = %bound_device_id, got = %device_id, "token bound to different device, rejecting");
-                    let err = serde_json::json!({
-                        "type": "error",
-                        "payload": { "code": "ERR_TOKEN_BOUND", "message": "token already bound to a different device" }
-                    });
-                    let _ = ws_sender.send(Message::Text(err.to_string().into())).await;
-                    let _ = ws_sender.close().await;
-                    return;
-                }
-            }
-            t
-        }
-        None => {
-            warn!(token = %token, "invalid registration token, rejecting connection");
-            let err = serde_json::json!({
-                "type": "error",
-                "payload": { "code": "ERR_INVALID_TOKEN", "message": "invalid registration token" }
-            });
-            let _ = ws_sender.send(Message::Text(err.to_string().into())).await;
-            let _ = ws_sender.close().await;
+    let lifecycle = hub.lifecycle.lock().await;
+    // Claim the token and device ownership in one transaction before publishing
+    // the connection or acknowledging registration.
+    let client_token = match store
+        .register_device(&token, &device_id, &name, &version)
+        .await
+    {
+        Ok(credential) => credential,
+        Err(error) => {
+            warn!(error = %error, "device registration rejected");
+            let reply = serde_json::json!({"type":"error","payload":{"code":"ERR_REGISTRATION","message":"invalid registration credentials"}});
+            let _ = crate::ws::send(&mut ws_sender, Message::Text(reply.to_string().into())).await;
+            let _ = crate::ws::send(&mut ws_sender, Message::Close(None)).await;
             return;
         }
     };
@@ -236,8 +237,9 @@ pub async fn handle_client_ws(
     // Only remove the old connection if it is still the current one; if its cleanup
     // already ran (or it was already superseded), `register` below simply overwrites.
     if let Some(old) = hub.get_by_token(&token).await {
-        warn!(token = %token, "duplicate registration, replacing old connection");
-        let _ = old.tx.send("__kick__".to_string()).await;
+        warn!("duplicate registration, replacing old connection");
+        old.cancel.cancel();
+        let _ = old.tx.try_send("__kick__".to_string());
         hub.unregister_if_current(&token, &old.connection_id).await;
     }
 
@@ -245,28 +247,40 @@ pub async fn handle_client_ws(
 
     let entry = hub.register(&token, &name, &version, &device_id, tx).await;
 
+    if protocol_version < 2 {
+        let service = crate::services::sessions::SessionService::new(
+            store.clone(),
+            hub.clone(),
+            web_hub.clone(),
+        );
+        if let Err(error) = service.reconcile(&device_id, &[], connected_at).await {
+            error!(%error,"legacy session cleanup failed");
+        }
+    }
     // Tell client it's registered
     let registered = serde_json::json!({
         "type": "registered",
-        "payload": { "device_id": entry.id }
+        "payload": { "device_id": entry.id, "protocol_version": remote_claude_protocol::PROTOCOL_VERSION }
     });
-    if ws_sender.send(Message::Text(registered.to_string().into())).await.is_err() {
-        hub.unregister_if_current(&token, &entry.connection_id).await;
+    if crate::ws::send(&mut ws_sender, Message::Text(registered.to_string().into()))
+        .await
+        .is_err()
+    {
+        hub.unregister_if_current(&token, &entry.connection_id)
+            .await;
+        let _ = store.set_device_online(&device_id, false).await;
         return;
     }
 
-    // Update store — bind device to the token owner
-    let device = Device::new(entry.id.clone(), name.clone(), version.clone(), client_token.user_id.clone());
-    store.upsert_device(device).await;
-    store.set_device_online(&entry.id, true).await;
-
-    // Bind token to device_id to prevent reuse on different devices
-    let _ = store.bind_client_token_device(&token, &entry.id).await;
-
     // Notify web UI that device is online
-    let online_msg = format!(r#"{{"type":"device_status","payload":{{"device_id":"{}","online":true}}}}"#, entry.id);
-    let _ = web_hub.send_to_user(&client_token.user_id, &online_msg).await;
+    let online_msg =
+        serde_json::json!({"type":"device_status","payload":{"device_id":entry.id,"online":true}})
+            .to_string();
+    let _ = web_hub
+        .send_to_user(&client_token.user_id, &online_msg)
+        .await;
 
+    drop(lifecycle);
     let device_id = entry.id.clone();
     let last_pong = entry.last_pong.clone();
     let heartbeat_interval = Duration::from_secs(config.heartbeat_interval_secs);
@@ -277,22 +291,30 @@ pub async fn handle_client_ws(
     let connection_id_fwd = entry.connection_id.clone();
     let last_pong_fwd = last_pong.clone();
     let web_hub_fwd = web_hub.clone();
+    let cancel = entry.cancel.clone();
     let pending_reqs_fwd = pending_dir_requests.clone();
+    let auth_token = token.clone();
     let forward_handle = tokio::spawn(async move {
         let mut ping_timer = tokio::time::interval(heartbeat_interval);
         ping_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
         loop {
             tokio::select! {
+                _=shutdown.cancelled()=>{let _=crate::ws::send(&mut ws_sender, Message::Close(None)).await;break;}
+                _=cancel.cancelled()=>{let _=crate::ws::send(&mut ws_sender, Message::Close(None)).await;break;}
                 // Periodic heartbeat: check timeout and send ping
                 _ = ping_timer.tick() => {
+                    if !matches!(store.device_token_valid(&auth_token, &device_id_fwd).await, Ok(true)) {
+                        let _ = crate::ws::send(&mut ws_sender, Message::Close(None)).await;
+                        break;
+                    }
                     let elapsed = last_pong_fwd.read().await.elapsed();
                     if elapsed > heartbeat_timeout {
                         warn!(device_id = %device_id_fwd, elapsed_secs = %elapsed.as_secs(), "heartbeat timeout, marking offline");
                         break;
                     }
                     // Send WebSocket ping; client's tungstenite auto-replies with Pong
-                    if ws_sender.send(Message::Ping(vec![].into())).await.is_err() {
+                    if crate::ws::send(&mut ws_sender, Message::Ping(vec![].into())).await.is_err() {
                         break;
                     }
                 }
@@ -300,10 +322,10 @@ pub async fn handle_client_ws(
                 Some(msg) = rx.recv() => {
                     if msg == "__kick__" {
                         info!("connection replaced by new registration");
-                        let _ = ws_sender.close().await;
+                        let _ = crate::ws::send(&mut ws_sender, Message::Close(None)).await;
                         break;
                     }
-                    if ws_sender.send(Message::Text(msg.into())).await.is_err() {
+                    if crate::ws::send(&mut ws_sender, Message::Text(msg.into())).await.is_err() {
                         break;
                     }
                 }
@@ -311,74 +333,55 @@ pub async fn handle_client_ws(
                 msg = ws_receiver.next() => {
                     match msg {
                         Some(Ok(Message::Text(text))) => {
-                            if text.len() > 1_048_576 {
-                                warn!(device_id = %device_id_fwd, "client message too large ({} bytes)", text.len());
-                                continue;
-                            }
-                            *last_pong_fwd.write().await = Instant::now();
-                            // Quick check: pong/status_update need no JSON parsing
-                            if text.len() <= 64 && (text.contains("\"pong\"") || text.contains("\"status_update\"")) {
-                                continue;
-                            }
-                            if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text) {
-                                let msg_type = parsed.get("type").and_then(|t| t.as_str());
-                                if msg_type == Some("result_chunk") {
-                                    // Forward result_chunk to the web user who owns this session
-                                    let payload = parsed.get("payload");
-                                    let session_id = payload.and_then(|p| p.get("session_id")).and_then(|s| s.as_str());
-                                    let done = payload.and_then(|p| p.get("done")).and_then(|d| d.as_bool()).unwrap_or(false);
-                                    if let Some(sid) = session_id {
-                                        if let Some(session) = web_hub_fwd.session_registry.get(sid).await {
-                                            if let Some(chunk) = payload.and_then(|p| p.get("chunk")).and_then(|c| c.as_str()) {
-                                                web_hub_fwd
-                                                    .session_registry
-                                                    .append_history(sid, chunk)
-                                                    .await;
-                                            }
-                                            if let Err(e) = web_hub_fwd.send_to_user(&session.user_id, &text).await {
-                                                warn!(session_id = %sid, user_id = %session.user_id, error = %e, "failed to forward to web user");
-                                            }
-                                            // PTY process exited: auto-close stale/invalid session.
-                                            if done {
-                                                web_hub_fwd.session_registry.unregister(sid).await;
-                                                let _ = store.close_session(sid).await;
-                                                let closed_msg = format!(
-                                                    r#"{{"type":"session_closed","payload":{{"session_id":"{sid}"}}}}"#
-                                                );
-                                                let _ = web_hub_fwd
-                                                    .send_to_user(&session.user_id, &closed_msg)
-                                                    .await;
-                                            }
-                                        } else {
-                                            warn!(session_id = %sid, "result_chunk for unknown session");
-                                        }
-                                    } else {
-                                        warn!(msg = %text, "result_chunk missing session_id");
-                                    }
-                                    continue;
-                                }
-                                if matches!(msg_type, Some("pong") | Some("status_update")) {
-                                    // heartbeat already updated above; nothing to forward
-                                    continue;
-                                }
-                                if msg_type == Some("directory_list") {
-                                    if let Some(payload) = parsed.get("payload") {
-                                        if let Some(request_id) = payload.get("request_id").and_then(|r| r.as_str()) {
-                                            if let Some(user_id) = pending_reqs_fwd
-                                                .lock()
-                                                .ok()
-                                                .and_then(|mut map| map.remove(request_id))
-                                            {
-                                                if let Err(e) = web_hub_fwd.send_to_user(&user_id, &text).await {
-                                                    warn!(request_id = %request_id, user_id = %user_id, error = %e, "failed to forward directory_list");
-                                                }
+                            if text.len()>1_048_576 { break; }
+                            *last_pong_fwd.write().await=Instant::now();
+                            let event=match serde_json::from_str::<remote_claude_protocol::DeviceEvent>(&text) {Ok(event)=>event,Err(error)=>{warn!(%error,"invalid device event");break;}};
+                            match event {
+                                remote_claude_protocol::DeviceEvent::ResultChunk(payload)=>{
+                                    let actor=web_hub_fwd.session_registry.get(&payload.session_id).await;
+                                    let _delivery=match actor.as_ref() {Some(actor)=>Some(actor.delivery.lock().await),None=>None};
+                                    let record=match store.get_session(&payload.session_id).await {Ok(record)=>record,Err(error)=>{error!(%error,"cannot accept output");break;}};
+                                    if let Some(record)=record {
+                                        if record.device_id!=device_id_fwd { warn!("output from wrong device");break; }
+                                        let fresh=if let Some(sequence)=payload.sequence {match store.accept_output(&record.id,&device_id_fwd,sequence,payload.done).await {Ok(fresh)=>fresh,Err(error)=>{error!(%error,"cannot acknowledge output");break;}}}else{!record.closed};
+                                        if fresh {
+                                            web_hub_fwd.session_registry.record_output(&record.id,&payload.chunk,payload.sequence).await;
+                                            web_hub_fwd.session_registry.set_phase(&record.id,remote_claude_protocol::SessionPhase::Running).await;
+                                            let _=web_hub_fwd.send_to_user(&record.user_id,&text).await;
+                                            if payload.done {
+                                                if payload.sequence.is_none() { if let Err(error)=store.close_session(&record.id).await {error!(%error,"cannot persist exit");break;} }
+                                                web_hub_fwd.session_registry.unregister(&record.id).await;
+                                                let closed=serde_json::json!({"type":"session_closed","payload":{"session_id":record.id}});
+                                                let _=web_hub_fwd.send_to_user(&record.user_id,&closed.to_string()).await;
                                             }
                                         }
                                     }
-                                    continue;
+                                    if let Some(sequence)=payload.sequence {
+                                        let ack=serde_json::json!({"type":"result_ack","payload":{"session_id":payload.session_id,"sequence":sequence}});
+                                        if crate::ws::send(&mut ws_sender, Message::Text(ack.to_string().into())).await.is_err(){break;}
+                                    }
                                 }
+                                remote_claude_protocol::DeviceEvent::SessionSnapshot(payload)=>{
+                                    if payload.session_ids.len()>64{break;}
+                                    let service=crate::services::sessions::SessionService::new(store.clone(),hub.clone(),web_hub_fwd.clone());
+                                    match service.reconcile(&device_id_fwd,&payload.session_ids,connected_at).await {
+                                        Ok(allowed)=>{let reply=serde_json::json!({"type":"sync_sessions","payload":{"session_ids":allowed}});if crate::ws::send(&mut ws_sender, Message::Text(reply.to_string().into())).await.is_err(){break;}}
+                                        Err(error)=>{error!(%error,"session reconciliation failed");break;}
+                                    }
+                                }
+                                remote_claude_protocol::DeviceEvent::DirectoryList(mut payload)=>{
+                                    if let Some(request)=pending_reqs_fwd.complete(&payload.request_id,&device_id_fwd){
+                                        if let Some(id)=request.client_request_id{payload.request_id=id;}
+                                        let reply=serde_json::json!({"type":"directory_list","payload":payload});
+                                        let _=web_hub_fwd.send_to_connection(&request.connection_id,&reply.to_string()).await;
+                                    }
+                                }
+                                remote_claude_protocol::DeviceEvent::StatusUpdate(payload)=>{
+                                    if let Err(error)=sqlx::query("UPDATE devices SET busy=? WHERE id=?").bind(payload.busy).bind(&device_id_fwd).execute(&store.pool).await {error!(%error,"cannot persist device status");break;}
+                                }
+                                remote_claude_protocol::DeviceEvent::Pong(_)=>{},
+                                remote_claude_protocol::DeviceEvent::Register(_)=>break,
                             }
-                            tracing::debug!(device_id = %device_id_fwd, msg = %text, "unhandled client message");
                         }
                         Some(Ok(Message::Pong(_))) => {
                             // Client auto-replied to our Ping, update heartbeat
@@ -409,6 +412,7 @@ pub async fn handle_client_ws(
         // Only take the device offline if THIS connection is still the current one;
         // otherwise the newer connection must be left untouched and the device must
         // stay online.
+        let _lifecycle = hub.lifecycle.lock().await;
         match hub.unregister_if_current(&token, &connection_id_fwd).await {
             Some(_) => {
                 // We removed our own connection. Double-check nobody re-registered
@@ -421,13 +425,33 @@ pub async fn handle_client_ws(
                     );
                 } else {
                     info!(device_id = %device_id_fwd, connection_id = %connection_id_fwd, "device going offline (last connection closed)");
-                    let sessions = web_hub_fwd.session_registry.list_by_device(&device_id_fwd).await;
-                    let notified: HashSet<&str> = sessions.iter().map(|s| s.user_id.as_str()).collect();
-                    let status_msg = format!(r#"{{"type":"device_status","payload":{{"device_id":"{}","online":false}}}}"#, device_id_fwd);
+                    let sessions = web_hub_fwd
+                        .session_registry
+                        .list_by_device(&device_id_fwd)
+                        .await;
+                    for session in &sessions {
+                        web_hub_fwd
+                            .session_registry
+                            .set_phase(
+                                &session.id,
+                                remote_claude_protocol::SessionPhase::Disconnected,
+                            )
+                            .await;
+                        if let Err(error) =
+                            store.set_session_state(&session.id, "disconnected").await
+                        {
+                            error!(%error,"cannot persist session state");
+                        }
+                    }
+                    let notified: HashSet<&str> =
+                        sessions.iter().map(|s| s.user_id.as_str()).collect();
+                    let status_msg = serde_json::json!({"type":"device_status","payload":{"device_id":device_id_fwd,"online":false}}).to_string();
                     for user_id in notified {
                         let _ = web_hub_fwd.send_to_user(user_id, &status_msg).await;
                     }
-                    store.set_device_online(&device_id_fwd, false).await;
+                    if let Err(error) = store.set_device_online(&device_id_fwd, false).await {
+                        error!(error = %error, "failed to persist device status");
+                    }
                 }
             }
             None => {
@@ -447,37 +471,44 @@ pub async fn handle_client_ws(
 
 async fn receive_register(
     receiver: &mut futures_util::stream::SplitStream<WebSocket>,
-) -> Option<(String, String, String, String)> {
+) -> Option<(String, String, String, String, u16)> {
+    let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let msg = timeout(Duration::from_secs(10), receiver.next()).await.ok()??;
+        let msg = tokio::time::timeout_at(deadline, receiver.next())
+            .await
+            .ok()??;
         match msg {
             Ok(Message::Text(text)) => {
                 if text.len() > 1_048_576 {
-                    warn!("register message too large ({} bytes)", text.len());
                     return None;
                 }
-                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&text) {
-                    if parsed.get("type").and_then(|t| t.as_str()) == Some("register") {
-                        let payload = parsed.get("payload")?;
-                        let token = payload.get("token")?.as_str()?.to_string();
-                        let name = payload.get("name")?.as_str()?.to_string();
-                        let version = payload.get("version").and_then(|v| v.as_str()).unwrap_or("0.1.0").to_string();
-                        let device_id = payload.get("device_id").and_then(|d| d.as_str()).unwrap_or("").to_string();
-                        let device_id = if device_id.is_empty() {
-                            Uuid::new_v4().to_string()
-                        } else {
-                            device_id
-                        };
-                        return Some((token, name, version, device_id));
+                let event =
+                    serde_json::from_str::<remote_claude_protocol::DeviceEvent>(&text).ok()?;
+                if let remote_claude_protocol::DeviceEvent::Register(payload) = event {
+                    let id = payload
+                        .device_id
+                        .filter(|id| !id.is_empty())
+                        .unwrap_or_else(|| Uuid::new_v4().to_string());
+                    if payload.token.is_empty()
+                        || payload.token.len() > 4096
+                        || payload.name.trim().is_empty()
+                        || payload.name.len() > 256
+                        || payload.version.len() > 128
+                        || id.len() > 256
+                    {
+                        return None;
                     }
+                    return Some((
+                        payload.token,
+                        payload.name,
+                        payload.version,
+                        id,
+                        payload.protocol_version.unwrap_or(1),
+                    ));
                 }
-                warn!(msg = %text, "unexpected message before registration");
-            }
-            Ok(Message::Close(_)) => return None,
-            Err(e) => {
-                error!(error = %e, "ws error during registration");
                 return None;
             }
+            Ok(Message::Close(_)) | Err(_) => return None,
             _ => {}
         }
     }
@@ -548,9 +579,7 @@ mod tests {
     #[tokio::test]
     async fn test_unregister_nonexistent() {
         let hub = ClientHub::new();
-        let removed = hub
-            .unregister_if_current("nonexistent", "whatever")
-            .await;
+        let removed = hub.unregister_if_current("nonexistent", "whatever").await;
         assert!(removed.is_none());
     }
 
@@ -587,7 +616,9 @@ mod tests {
         let hub = ClientHub::new();
         let (tx, mut rx) = mpsc::channel(256);
 
-        let entry = hub.register("token-send", "pc-send", "1.0", "dev-send", tx).await;
+        let entry = hub
+            .register("token-send", "pc-send", "1.0", "dev-send", tx)
+            .await;
 
         let result = hub.send_to_device(&entry.id, "test message").await;
         assert!(result.is_ok());
@@ -612,7 +643,9 @@ mod tests {
         let hub = ClientHub::new();
         let (tx, _rx) = mpsc::channel(256);
 
-        let entry = hub.register("token-1", "pc-1", "1.0", "my-fixed-device-id", tx).await;
+        let entry = hub
+            .register("token-1", "pc-1", "1.0", "my-fixed-device-id", tx)
+            .await;
         assert_eq!(entry.id, "my-fixed-device-id");
     }
 
@@ -640,11 +673,15 @@ mod tests {
 
         // Connection A registers first.
         let (tx_a, mut rx_a) = mpsc::channel(256);
-        let entry_a = hub.register("token-race", "pc", "1.0", "dev-race", tx_a).await;
+        let entry_a = hub
+            .register("token-race", "pc", "1.0", "dev-race", tx_a)
+            .await;
 
         // Connection B reconnects (same token + device_id) BEFORE A's cleanup runs.
         let (tx_b, mut rx_b) = mpsc::channel(256);
-        let entry_b = hub.register("token-race", "pc", "1.0", "dev-race", tx_b).await;
+        let entry_b = hub
+            .register("token-race", "pc", "1.0", "dev-race", tx_b)
+            .await;
         assert_ne!(entry_a.connection_id, entry_b.connection_id);
         assert!(hub.is_device_online("dev-race").await);
 
@@ -652,7 +689,10 @@ mod tests {
         let removed = hub
             .unregister_if_current("token-race", &entry_a.connection_id)
             .await;
-        assert!(removed.is_none(), "stale cleanup must not remove the new connection");
+        assert!(
+            removed.is_none(),
+            "stale cleanup must not remove the new connection"
+        );
 
         // B is still online and can receive commands routed by device_id.
         assert!(hub.is_device_online("dev-race").await);
@@ -671,13 +711,18 @@ mod tests {
         let hub = ClientHub::new();
         let (tx, _rx) = mpsc::channel(256);
 
-        let entry = hub.register("token-solo", "pc", "1.0", "dev-solo", tx).await;
+        let entry = hub
+            .register("token-solo", "pc", "1.0", "dev-solo", tx)
+            .await;
         assert!(hub.is_device_online("dev-solo").await);
 
         let removed = hub
             .unregister_if_current("token-solo", &entry.connection_id)
             .await;
-        assert!(removed.is_some(), "the current connection must be able to unregister");
+        assert!(
+            removed.is_some(),
+            "the current connection must be able to unregister"
+        );
         assert!(!hub.is_device_online("dev-solo").await);
         assert!(hub.get_by_token("token-solo").await.is_none());
     }
@@ -695,7 +740,10 @@ mod tests {
             .await;
         assert!(removed.is_none());
         assert!(hub.is_device_online("dev-x").await);
-        assert_eq!(entry.connection_id, hub.get_by_token("token-x").await.unwrap().connection_id);
+        assert_eq!(
+            entry.connection_id,
+            hub.get_by_token("token-x").await.unwrap().connection_id
+        );
     }
 
     #[tokio::test]
@@ -703,7 +751,8 @@ mod tests {
         let hub = ClientHub::new();
         let (tx, _rx) = mpsc::channel(256);
 
-        hub.register("token-kick", "pc", "1.0", "dev-kick", tx).await;
+        hub.register("token-kick", "pc", "1.0", "dev-kick", tx)
+            .await;
         assert!(hub.is_device_online("dev-kick").await);
 
         let token = hub.kick_and_unregister("dev-kick").await;

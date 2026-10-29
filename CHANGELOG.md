@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Refactoring
+
+- Unify authentication for HTTP, WebSocket handshakes and active connections; use bounded asynchronous password work, typed store errors, SQLx migrations and atomic device-token binding.
+- Introduce SessionService for idempotent creation, ownership, close, device removal and reconnect reconciliation; isolate browser connections and share per-page sockets.
+- Keep PTYs alive across network reconnects with bounded backpressure, byte-preserving output, incremental UTF-8, ordered EOF, output acknowledgements and scoped history replay.
+- Generate browser types from the shared Rust protocol; validate incoming events with Zod and consolidate server data in TanStack Query.
+- Split administration features and reusable UI; stream downloads and derive download commands from available server assets.
+- Add clap init/run/config commands, platform config migration, atomic persistence, and cargo-dist archives/installers for five target platforms.
+- Add real WebSocket, PTY, browser and protocol-generation regression checks to CI.
+
 ### Dependencies
 
 - Upgrade all Rust and web direct dependencies to the latest stable releases verified on 2026-10-28, including jsonwebtoken 11, tokio-tungstenite 0.30, Argon2 0.6, React 19.3, TypeScript 7, and Vitest 5; refresh both lockfiles.

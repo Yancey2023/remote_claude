@@ -3,18 +3,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::ws::{Message, WebSocket};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::StreamExt;
 use tokio::sync::{mpsc, RwLock};
-use tokio::time::timeout;
+
 use tracing::{error, info, warn};
 use uuid::Uuid;
 
-use crate::auth::jwt::verify_token;
 use crate::config::Config;
 use crate::store::SqliteStore;
 
 use super::client_hub::ClientHub;
-use super::session::{SessionActor, SessionRegistry};
+use super::session::SessionRegistry;
 
 /// Represents a connected web UI client with an authenticated user.
 pub struct WebSession {
@@ -37,33 +36,60 @@ impl WebHub {
         }
     }
 
-    pub async fn register(&self, user_id: String, _username: String) -> mpsc::Receiver<String> {
+    pub async fn register(
+        &self,
+        user_id: String,
+        _username: String,
+    ) -> (String, mpsc::Receiver<String>) {
         let (tx, rx) = mpsc::channel(256);
-        let session = WebSession {
-            user_id,
-            tx,
-        };
+        let connection_id = Uuid::new_v4().to_string();
         self.sessions
             .write()
             .await
-            .insert(session.user_id.clone(), session);
-        rx
+            .insert(connection_id.clone(), WebSession { user_id, tx });
+        (connection_id, rx)
     }
 
-    pub async fn unregister(&self, user_id: &str) {
-        self.sessions.write().await.remove(user_id);
+    pub async fn unregister(&self, connection_id: &str) {
+        self.sessions.write().await.remove(connection_id);
+    }
+
+    pub async fn send_to_connection(&self, connection_id: &str, msg: &str) -> Result<(), String> {
+        let tx = self
+            .sessions
+            .read()
+            .await
+            .get(connection_id)
+            .map(|s| s.tx.clone())
+            .ok_or("connection closed")?;
+        // This may be called by the task consuming this same queue. Never wait
+        // for capacity here: a slow consumer is disconnected instead of deadlocking.
+        tx.try_send(msg.to_owned())
+            .map_err(|_| "web output queue full or closed".into())
     }
 
     pub async fn send_to_user(&self, user_id: &str, msg: &str) -> Result<(), String> {
-        let sessions = self.sessions.read().await;
-        let session = sessions
-            .get(user_id)
-            .ok_or_else(|| "user not connected".to_string())?;
-        session
-            .tx
-            .send(msg.to_string())
+        let targets: Vec<_> = self
+            .sessions
+            .read()
             .await
-            .map_err(|_| "web channel closed".to_string())
+            .iter()
+            .filter(|(_, s)| s.user_id == user_id)
+            .map(|(id, s)| (id.clone(), s.tx.clone()))
+            .collect();
+        for (id, tx) in targets {
+            if tx.try_send(msg.to_owned()).is_err() {
+                self.unregister(&id).await;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn disconnect_user(&self, user_id: &str) {
+        self.sessions
+            .write()
+            .await
+            .retain(|_, s| s.user_id != user_id);
     }
 }
 
@@ -74,21 +100,35 @@ pub async fn handle_web_ws(
     client_hub: ClientHub,
     store: SqliteStore,
     config: Config,
-    pending_dir_requests: Arc<std::sync::Mutex<HashMap<String, String>>>,
+    pending_dir_requests: super::requests::RequestBroker,
+    shutdown: tokio_util::sync::CancellationToken,
 ) {
     let (mut ws_sender, mut ws_receiver) = ws.split();
 
-    let (user_id, username) = match receive_auth(&mut ws_receiver, &config).await {
+    let claims = match receive_auth(&mut ws_receiver, &config, &store).await {
         Some(auth) => auth,
         None => {
+            let error = serde_json::json!({"type":"error","payload":{"code":"ERR_UNAUTHORIZED","message":"authentication failed"}});
+            let _ = crate::ws::send(&mut ws_sender, Message::Text(error.to_string().into())).await;
+            let _ = crate::ws::send(&mut ws_sender, Message::Close(None)).await;
             warn!("web ws disconnected before auth");
             return;
         }
     };
 
+    let user_id = claims.sub.clone();
+    let username = claims.username.clone();
     info!(user_id = %user_id, username = %username, "web UI connected");
 
-    let rx = hub.register(user_id.clone(), username.clone()).await;
+    let (connection_id, rx) = hub.register(user_id.clone(), username.clone()).await;
+    let ack = serde_json::json!({"type":"auth_ok","payload":{"connection_id":connection_id,"protocol_version":2}});
+    if crate::ws::send(&mut ws_sender, Message::Text(ack.to_string().into()))
+        .await
+        .is_err()
+    {
+        hub.unregister(&connection_id).await;
+        return;
+    }
     let mut rx = rx;
 
     let hub_clone = hub.clone();
@@ -97,11 +137,21 @@ pub async fn handle_web_ws(
     let user_id_clone = user_id.clone();
     let pending_reqs_clone = pending_dir_requests.clone();
 
+    let connection_id_clone = connection_id.clone();
     let recv_handle = tokio::spawn(async move {
+        let mut validation = tokio::time::interval(Duration::from_secs(5));
         loop {
             tokio::select! {
-                Some(msg) = rx.recv() => {
-                    if ws_sender.send(Message::Text(msg.into())).await.is_err() {
+                _=shutdown.cancelled()=>{let _=crate::ws::send(&mut ws_sender, Message::Close(None)).await;break;}
+                _ = validation.tick() => {
+                    if crate::auth::service::AuthService::validate(&claims, &config, &store_clone).await.is_err() {
+                        let _ = crate::ws::send(&mut ws_sender, Message::Close(None)).await;
+                        break;
+                    }
+                }
+                next = rx.recv() => {
+                    let Some(msg) = next else { let _ = crate::ws::send(&mut ws_sender, Message::Close(None)).await; break; };
+                    if crate::ws::send(&mut ws_sender, Message::Text(msg.into())).await.is_err() {
                         break;
                     }
                 }
@@ -110,15 +160,21 @@ pub async fn handle_web_ws(
                         Some(Ok(Message::Text(text))) => {
                             if text.len() > 1_048_576 {
                                 warn!("web ws message too large ({} bytes)", text.len());
-                                let _ = ws_sender.send(Message::Text(
+                                let _ = crate::ws::send(&mut ws_sender, Message::Text(
                                     serde_json::json!({"type":"error","payload":{"code":"ERR_MSG_TOO_LARGE","message":"message too large"}}).to_string().into()
                                 )).await;
                                 continue;
                             }
+                            if crate::auth::service::AuthService::validate(&claims, &config, &store_clone).await.is_err() {
+                                let _ = crate::ws::send(&mut ws_sender, Message::Close(None)).await;
+                                break;
+                            }
                             if let Err(e) = handle_web_message(
-                                &text, &user_id_clone, &hub_clone, &client_hub_clone, &store_clone, &pending_reqs_clone
+                                &text, &user_id_clone, &connection_id_clone, &hub_clone, &client_hub_clone, &store_clone, &pending_reqs_clone
                             ).await {
-                                warn!(error = %e, "handling web message");
+                                let request_id=serde_json::from_str::<serde_json::Value>(&text).ok().and_then(|v|v["payload"]["request_id"].as_str().map(str::to_owned));
+                                let reply = serde_json::json!({"type":"error","payload":{"code":"ERR_REQUEST","message":e,"request_id":request_id}});
+                                let _ = crate::ws::send(&mut ws_sender, Message::Text(reply.to_string().into())).await;
                             }
                         }
                         Some(Ok(Message::Close(_))) | None => break,
@@ -136,16 +192,21 @@ pub async fn handle_web_ws(
     recv_handle.await.ok();
 
     // Sessions persist across disconnects; PTY keeps running
-    hub.unregister(&user_id).await;
+    pending_dir_requests.remove_connection(&connection_id);
+    hub.unregister(&connection_id).await;
     info!(user_id = %user_id, "web UI disconnected");
 }
 
 async fn receive_auth(
     receiver: &mut futures_util::stream::SplitStream<WebSocket>,
     config: &Config,
-) -> Option<(String, String)> {
+    store: &SqliteStore,
+) -> Option<crate::auth::jwt::Claims> {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
-        let msg = timeout(Duration::from_secs(10), receiver.next()).await.ok()??;
+        let msg = tokio::time::timeout_at(deadline, receiver.next())
+            .await
+            .ok()??;
         match msg {
             Ok(Message::Text(text)) => {
                 if text.len() > 1_048_576 {
@@ -156,10 +217,13 @@ async fn receive_auth(
                     if parsed.get("type").and_then(|t| t.as_str()) == Some("auth") {
                         let payload = parsed.get("payload")?;
                         let token = payload.get("token")?.as_str()?;
-                        match verify_token(token, &config.jwt_secret) {
-                            Ok(claims) => return Some((claims.sub, claims.username)),
+                        match crate::auth::service::AuthService::authenticate(token, config, store)
+                            .await
+                        {
+                            Ok(claims) => return Some(claims),
                             Err(e) => {
                                 warn!(error = %e, "web ws auth failed");
+                                return None;
                             }
                         }
                     }
@@ -174,190 +238,102 @@ async fn receive_auth(
 async fn handle_web_message(
     text: &str,
     user_id: &str,
+    connection_id: &str,
     hub: &WebHub,
     client_hub: &ClientHub,
     store: &SqliteStore,
-    pending_reqs: &Arc<std::sync::Mutex<HashMap<String, String>>>,
+    pending_reqs: &super::requests::RequestBroker,
 ) -> Result<(), String> {
-    let parsed: serde_json::Value =
-        serde_json::from_str(text).map_err(|e| format!("invalid JSON: {}", e))?;
-
-    let msg_type = parsed
-        .get("type")
-        .and_then(|t| t.as_str())
-        .ok_or("missing type")?;
-
-    match msg_type {
-        "attach_session" => {
-            let payload = parsed.get("payload").ok_or("missing payload")?;
-            let session_id = payload
-                .get("session_id")
-                .and_then(|s| s.as_str())
-                .ok_or("missing session_id")?;
-
-            let session = hub
-                .session_registry
-                .get(session_id)
+    use remote_claude_protocol::WebRequest;
+    let request: WebRequest =
+        serde_json::from_str(text).map_err(|e| format!("invalid message: {e}"))?;
+    let service = crate::services::sessions::SessionService::new(
+        store.clone(),
+        client_hub.clone(),
+        hub.clone(),
+    );
+    match request {
+        WebRequest::AttachSession(payload) => {
+            let session = service
+                .owned(user_id, &payload.session_id)
                 .await
-                .ok_or("session not found")?;
-
-            if session.user_id != user_id {
-                return Err("not your session".to_string());
-            }
-
-            if let Some(history) = hub.session_registry.get_history(session_id).await {
-                if !history.is_empty() {
-                    let replay_msg = serde_json::json!({
-                        "type": "result_chunk",
-                        "payload": {
-                            "session_id": session_id,
-                            "chunk": history,
-                            "done": false,
-                            "replay": true
-                        }
-                    });
-                    hub.send_to_user(user_id, &replay_msg.to_string()).await?;
+                .map_err(|e| e.to_string())?;
+            let _delivery = session.delivery.lock().await;
+            if let Some(history) = hub.session_registry.get_history(&session.id).await {
+                {
+                    let replay = serde_json::json!({"type":"result_chunk","payload":{"session_id":session.id,"chunk":history,"done":false,"replay":true,"sequence":hub.session_registry.history_sequence(&session.id).await}});
+                    hub.send_to_connection(connection_id, &replay.to_string())
+                        .await?;
                 }
             }
-        }
-        "command" | "terminal_input" | "terminal_resize" => {
-            let payload = parsed.get("payload").ok_or("missing payload")?;
-            let session_id = payload
-                .get("session_id")
-                .and_then(|s| s.as_str())
-                .ok_or("missing session_id")?;
-
-            let session = hub
-                .session_registry
-                .get(session_id)
-                .await
-                .ok_or("session not found")?;
-
-            if session.user_id != user_id {
-                return Err("not your session".to_string());
-            }
-
-            // Forward original text directly — avoids re-serialization
-            client_hub
-                .send_to_device(&session.device_id, text)
+            let reply = serde_json::json!({"type":"session_attached","payload":{"session_id":session.id,"state":session.phase}});
+            hub.send_to_connection(connection_id, &reply.to_string())
                 .await?;
         }
-        "create_session" => {
-            let payload = parsed.get("payload").ok_or("missing payload")?;
-            let device_id = payload
-                .get("device_id")
-                .and_then(|d| d.as_str())
-                .ok_or("missing device_id")?;
-            let cwd = payload
-                .get("cwd")
-                .and_then(|c| c.as_str())
-                .map(|s| s.to_string());
-            let program = payload
-                .get("program")
-                .and_then(|p| p.as_str())
-                .filter(|p| !p.is_empty())
-                .map(|s| s.to_string());
-
-            // Verify device belongs to the authenticated user
-            if !store.device_belongs_to_user(device_id, user_id).await {
-                return Err("not your device".to_string());
-            }
-
-            let device = client_hub
-                .get_by_device_id(device_id)
+        WebRequest::CreateSession(payload) => {
+            service
+                .create_for_connection(user_id, payload, Some(connection_id))
                 .await
-                .ok_or("device not found or offline")?;
-
-            let session =
-                SessionActor::new(device.id.clone(), user_id.to_string());
-
-            let session_id = hub.session_registry.register(session).await;
-
-            // Persist to database
-            let db_session = crate::models::Session::new(
-                session_id.clone(),
-                device_id.to_string(),
-                user_id.to_string(),
-                cwd.clone(),
-            );
-            let _ = store.create_session(db_session).await;
-
-            // Notify the web about the new session
-            let msg = serde_json::json!({
-                "type": "session_created",
-                "payload": {
-                    "session_id": session_id,
-                    "device_id": device_id,
-                    "cwd": cwd,
-                    "program": program
-                }
-            });
-
-            hub.send_to_user(user_id, &msg.to_string()).await?;
+                .map_err(|e| e.to_string())?;
         }
-        "close_session" => {
-            let payload = parsed.get("payload").ok_or("missing payload")?;
-            let session_id = payload
-                .get("session_id")
-                .and_then(|s| s.as_str())
-                .ok_or("missing session_id")?;
-
-            if let Some(session) = hub.session_registry.get(session_id).await {
-                if session.user_id == user_id {
-                    let _ = client_hub.send_to_device(&session.device_id, text).await;
-                    hub.session_registry.unregister(session_id).await;
-                } else {
-                    return Err("not your session".to_string());
-                }
-            }
-        }
-        "list_directory" => {
-            let payload = parsed.get("payload").ok_or("missing payload")?;
-            let device_id = payload
-                .get("device_id")
-                .and_then(|d| d.as_str())
-                .ok_or("missing device_id")?;
-            let path = payload
-                .get("path")
-                .and_then(|p| p.as_str())
-                .unwrap_or("");
-
-            // Verify device belongs to the authenticated user
-            if !store.device_belongs_to_user(device_id, user_id).await {
-                return Err("not your device".to_string());
-            }
-
-            // Verify device is online
-            client_hub
-                .get_by_device_id(device_id)
+        WebRequest::CloseSession(payload) => {
+            service
+                .close(user_id, &payload.session_id)
                 .await
-                .ok_or("device not found or offline")?;
-
-            let request_id = Uuid::new_v4().to_string();
-
-            // Track this request for routing the response back
-            pending_reqs
-                .lock()
-                .map_err(|e| format!("lock error: {}", e))?
-                .insert(request_id.clone(), user_id.to_string());
-
-            // Forward to device with request_id
-            let fwd_msg = serde_json::json!({
-                "type": "list_directory",
-                "payload": {
-                    "path": path,
-                    "request_id": request_id,
-                }
-            });
-
+                .map_err(|e| e.to_string())?;
+        }
+        WebRequest::TerminalInput(payload) => {
+            let session = service
+                .owned(user_id, &payload.session_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            let message = serde_json::json!({"type":"terminal_input","payload":{"session_id":session.id,"data":payload.data,"cwd":session.cwd,"program":session.program}});
             client_hub
-                .send_to_device(device_id, &fwd_msg.to_string())
+                .send_to_device(&session.device_id, &message.to_string())
                 .await?;
         }
-        _ => {
-            warn!(type = %msg_type, "unknown web message type");
+        WebRequest::TerminalResize(payload) => {
+            let session = service
+                .owned(user_id, &payload.session_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            if payload.cols == 0 || payload.rows == 0 {
+                return Err("invalid terminal size".into());
+            }
+            client_hub.send_to_device(&session.device_id, text).await?;
         }
+        WebRequest::Command(payload) => {
+            let session = service
+                .owned(user_id, &payload.session_id)
+                .await
+                .map_err(|e| e.to_string())?;
+            client_hub.send_to_device(&session.device_id, text).await?;
+        }
+        WebRequest::ListDirectory(payload) => {
+            if !store
+                .device_belongs_to_user(&payload.device_id, user_id)
+                .await
+                .map_err(|e| e.to_string())?
+            {
+                return Err("not your device".into());
+            }
+            let id = Uuid::new_v4().to_string();
+            pending_reqs.insert(
+                id.clone(),
+                connection_id.into(),
+                payload.device_id.clone(),
+                payload.request_id,
+            )?;
+            let message = serde_json::json!({"type":"list_directory","payload":{"path":payload.path,"request_id":id}});
+            if let Err(error) = client_hub
+                .send_to_device(&payload.device_id, &message.to_string())
+                .await
+            {
+                pending_reqs.remove(&id);
+                return Err(error);
+            }
+        }
+        WebRequest::Auth(_) => return Err("already authenticated".into()),
     }
-
     Ok(())
 }

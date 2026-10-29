@@ -1,9 +1,8 @@
 use axum::http::{header, HeaderMap, HeaderValue};
 use axum::{routing::post, Json, Router};
 use serde::{Deserialize, Serialize};
-use std::net::{IpAddr, Ipv4Addr};
+
 use std::sync::Arc;
-use tokio::sync::RwLock;
 
 use crate::auth::extractor::AuthUser;
 use crate::auth::jwt::create_token;
@@ -12,7 +11,7 @@ use crate::error::AppError;
 use crate::models::UserRole;
 use crate::ws::AppState;
 
-pub fn router() -> Router<Arc<RwLock<AppState>>> {
+pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/login", post(login))
         .route("/logout", post(logout))
@@ -20,27 +19,19 @@ pub fn router() -> Router<Arc<RwLock<AppState>>> {
         .route("/change-password", post(change_password))
 }
 
-#[derive(Deserialize)]
-pub struct LoginRequest {
-    pub username: String,
-    pub password: String,
-}
+pub use remote_claude_protocol::LoginRequest;
 
-#[derive(Serialize)]
-pub struct LoginResponse {
-    pub token: String,
-    pub user_id: String,
-    pub username: String,
-    pub role: String,
-}
+pub use remote_claude_protocol::LoginResponse;
 
 async fn login(
-    state: axum::extract::State<Arc<RwLock<AppState>>>,
+    state: axum::extract::State<Arc<AppState>>,
     headers: HeaderMap,
     Json(req): Json<LoginRequest>,
 ) -> Result<(HeaderMap, Json<LoginResponse>), AppError> {
     if req.username.trim().is_empty() || req.password.trim().is_empty() {
-        return Err(AppError::BadRequest("username and password required".into()));
+        return Err(AppError::BadRequest(
+            "username and password required".into(),
+        ));
     }
 
     if req.username.len() > 64 || req.password.len() > 256 {
@@ -48,20 +39,9 @@ async fn login(
     }
 
     // Extract client IP from headers (trusted nginx proxy) or fall back to a safe default
-    let client_ip = headers
-        .get("X-Forwarded-For")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next().map(|s| s.trim()))
-        .and_then(|s| s.parse::<IpAddr>().ok())
-        .or_else(|| {
-            headers
-                .get("X-Real-IP")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<IpAddr>().ok())
-        })
-        .unwrap_or(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)));
+    let client_ip = crate::network::extract_client_ip(&headers);
 
-    let state = state.read().await;
+    let state = &state;
 
     // Rate limit: check before processing credentials
     if !state.login_rate_limiter.check_and_record(client_ip) {
@@ -85,7 +65,7 @@ async fn login(
             config.jwt_expiry_hours,
             0,
         )
-        .map_err(|e| AppError::Internal(e))?;
+        .map_err(AppError::from)?;
 
         state.login_rate_limiter.clear(client_ip);
 
@@ -101,26 +81,30 @@ async fn login(
                 .map_err(|_| AppError::Internal("invalid cookie value".into()))?,
         );
 
-        return Ok((resp_headers, Json(LoginResponse {
-            token,
-            user_id: "admin".into(),
-            username: req.username,
-            role: "Admin".into(),
-        })));
+        return Ok((
+            resp_headers,
+            Json(LoginResponse {
+                token,
+                user_id: "admin".into(),
+                username: req.username,
+                role: "Admin".into(),
+            }),
+        ));
     }
 
     // Check regular users from store
     let user = state
         .store
         .get_user_by_username(&req.username)
-        .await
+        .await?
         .ok_or(AppError::Unauthorized("invalid credentials".into()))?;
 
     if !user.enabled {
         return Err(AppError::Forbidden("account disabled".into()));
     }
 
-    let valid = password::verify_password(&req.password, &user.password_hash)
+    let valid = password::verify_password_async(req.password.clone(), user.password_hash.clone())
+        .await
         .map_err(|_| AppError::Internal("password verification error".into()))?;
 
     if !valid {
@@ -135,7 +119,7 @@ async fn login(
         config.jwt_expiry_hours,
         user.token_version,
     )
-    .map_err(|e| AppError::Internal(e))?;
+    .map_err(AppError::from)?;
 
     state.login_rate_limiter.clear(client_ip);
 
@@ -151,12 +135,15 @@ async fn login(
             .map_err(|_| AppError::Internal("invalid cookie value".into()))?,
     );
 
-    Ok((resp_headers, Json(LoginResponse {
-        token,
-        user_id: user.id,
-        username: user.username,
-        role: user.role.as_str().to_string(),
-    })))
+    Ok((
+        resp_headers,
+        Json(LoginResponse {
+            token,
+            user_id: user.id,
+            username: user.username,
+            role: user.role.as_str().to_string(),
+        }),
+    ))
 }
 
 #[derive(Deserialize)]
@@ -166,7 +153,7 @@ pub struct ChangePasswordRequest {
 }
 
 async fn change_password(
-    state: axum::extract::State<Arc<RwLock<AppState>>>,
+    state: axum::extract::State<Arc<AppState>>,
     user: AuthUser,
     Json(req): Json<ChangePasswordRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
@@ -179,12 +166,12 @@ async fn change_password(
         return Err(AppError::BadRequest("new password too long".into()));
     }
 
-    let mut db_user = {
-        let state = state.read().await;
+    let db_user = {
+        let state = &state;
         state
             .store
             .get_user(&user.user_id)
-            .await
+            .await?
             .ok_or(AppError::BadRequest(
                 "password change not supported for this account type".into(),
             ))?
@@ -193,26 +180,31 @@ async fn change_password(
     // Admin users created via config don't have DB entries, so they'd hit the error above.
     // For DB-stored users (including those with role=Admin), verify current password.
 
-    let valid = password::verify_password(&req.current_password, &db_user.password_hash)
-        .map_err(|_| AppError::Internal("password verification error".into()))?;
+    let valid = password::verify_password_async(
+        req.current_password.clone(),
+        db_user.password_hash.clone(),
+    )
+    .await
+    .map_err(|_| AppError::Internal("password verification error".into()))?;
 
     if !valid {
-        return Err(AppError::Unauthorized("current password is incorrect".into()));
+        return Err(AppError::Unauthorized(
+            "current password is incorrect".into(),
+        ));
     }
 
-    let new_hash = password::hash_password(&req.new_password)
-        .map_err(|e| AppError::Internal(e))?;
-
-    db_user.password_hash = new_hash;
-
-    let store = state.read().await.store.clone();
-    store.update_user(db_user).await.map_err(|e| AppError::Internal(e))?;
-    store
-        .increment_token_version(&user.user_id)
+    let new_hash = password::hash_password_async(req.new_password.clone())
         .await
-        .map_err(|e| AppError::Internal(e))?;
+        .map_err(AppError::from)?;
 
-    Ok(Json(serde_json::json!({ "message": "password changed successfully" })))
+    state
+        .store
+        .update_password(&user.user_id, &new_hash)
+        .await?;
+    state.web_hub.disconnect_user(&user.user_id).await;
+    Ok(Json(
+        serde_json::json!({ "message": "password changed successfully" }),
+    ))
 }
 
 #[derive(Serialize)]
@@ -220,17 +212,18 @@ struct LogoutResponse {
     message: String,
 }
 
-async fn logout(
-    _user: AuthUser,
-) -> (HeaderMap, Json<LogoutResponse>) {
+async fn logout(_user: AuthUser) -> (HeaderMap, Json<LogoutResponse>) {
     let mut resp_headers = HeaderMap::new();
     resp_headers.insert(
         header::SET_COOKIE,
         HeaderValue::from_static("token=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"),
     );
-    (resp_headers, Json(LogoutResponse {
-        message: "logged out".into(),
-    }))
+    (
+        resp_headers,
+        Json(LogoutResponse {
+            message: "logged out".into(),
+        }),
+    )
 }
 
 #[derive(Serialize)]
@@ -243,7 +236,7 @@ struct VerifyResponse {
 }
 
 async fn verify(
-    _state: axum::extract::State<Arc<RwLock<AppState>>>,
+    _state: axum::extract::State<Arc<AppState>>,
     headers: HeaderMap,
     user: AuthUser,
 ) -> Json<VerifyResponse> {
@@ -260,30 +253,7 @@ async fn verify(
 
 /// Helper: try Authorization: Bearer first, then Cookie: token=<jwt>
 fn extract_token_from_headers(headers: &HeaderMap) -> String {
-    if let Some(token) = headers
-        .get("Authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-    {
-        return token.to_string();
-    }
-    if let Some(token) = headers.get("Cookie").and_then(|v| v.to_str().ok()).and_then(
-        |cookie_str| {
-            cookie_str.split(';').find_map(|pair| {
-                let mut split = pair.splitn(2, '=');
-                let name = split.next()?.trim();
-                let value = split.next()?;
-                if name.eq_ignore_ascii_case("token") {
-                    Some(value.to_string())
-                } else {
-                    None
-                }
-            })
-        },
-    ) {
-        return token;
-    }
-    String::new()
+    crate::auth::extractor::extract_token(headers).unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -324,13 +294,20 @@ mod tests {
 
     #[tokio::test]
     async fn test_change_password_flow_with_store() {
-        let store = crate::store::SqliteStore::new("sqlite::memory:").await.unwrap();
+        let store = crate::store::SqliteStore::new("sqlite::memory:")
+            .await
+            .unwrap();
         let password_hash = password::hash_password("old-pass").unwrap();
-        let user = User::new("uid-1".into(), "testuser".into(), password_hash, UserRole::User);
+        let user = User::new(
+            "uid-1".into(),
+            "testuser".into(),
+            password_hash,
+            UserRole::User,
+        );
         store.create_user(user).await.unwrap();
 
         // Verify old password works
-        let db_user = store.get_user("uid-1").await.unwrap();
+        let db_user = store.get_user("uid-1").await.unwrap().unwrap();
         assert!(password::verify_password("old-pass", &db_user.password_hash).unwrap());
 
         // Simulate change_password logic: hash new password and update
@@ -340,7 +317,7 @@ mod tests {
         store.update_user(updated_user).await.unwrap();
 
         // Verify new password works
-        let db_user = store.get_user("uid-1").await.unwrap();
+        let db_user = store.get_user("uid-1").await.unwrap().unwrap();
         assert!(password::verify_password("new-pass", &db_user.password_hash).unwrap());
         // Verify old password no longer works
         assert!(!password::verify_password("old-pass", &db_user.password_hash).unwrap());
@@ -348,12 +325,19 @@ mod tests {
 
     #[tokio::test]
     async fn test_change_password_wrong_current_password_fails() {
-        let store = crate::store::SqliteStore::new("sqlite::memory:").await.unwrap();
+        let store = crate::store::SqliteStore::new("sqlite::memory:")
+            .await
+            .unwrap();
         let password_hash = password::hash_password("correct-pass").unwrap();
-        let user = User::new("uid-2".into(), "testuser2".into(), password_hash, UserRole::User);
+        let user = User::new(
+            "uid-2".into(),
+            "testuser2".into(),
+            password_hash,
+            UserRole::User,
+        );
         store.create_user(user).await.unwrap();
 
-        let db_user = store.get_user("uid-2").await.unwrap();
+        let db_user = store.get_user("uid-2").await.unwrap().unwrap();
 
         // Wrong current password should not verify
         assert!(!password::verify_password("wrong-pass", &db_user.password_hash).unwrap());
@@ -362,9 +346,16 @@ mod tests {
     #[tokio::test]
     async fn test_change_password_short_new_password_validated() {
         // The handler rejects < 6 chars, test the validation rule
-        let store = crate::store::SqliteStore::new("sqlite::memory:").await.unwrap();
+        let store = crate::store::SqliteStore::new("sqlite::memory:")
+            .await
+            .unwrap();
         let password_hash = password::hash_password("current-pass").unwrap();
-        let user = User::new("uid-3".into(), "testuser3".into(), password_hash, UserRole::User);
+        let user = User::new(
+            "uid-3".into(),
+            "testuser3".into(),
+            password_hash,
+            UserRole::User,
+        );
         store.create_user(user).await.unwrap();
 
         // Short password attempt
@@ -373,11 +364,9 @@ mod tests {
         // Hash and store should still work (this tests that validation
         // is handled by the handler, not the store)
         let short_hash = password::hash_password(short).unwrap();
-        let mut db_user = store.get_user("uid-3").await.unwrap();
-        db_user.password_hash = short_hash;
-        store.update_user(db_user).await.unwrap();
+        store.update_password("uid-3", &short_hash).await.unwrap();
 
-        let db_user = store.get_user("uid-3").await.unwrap();
+        let db_user = store.get_user("uid-3").await.unwrap().unwrap();
         assert!(password::verify_password(short, &db_user.password_hash).unwrap());
     }
 
@@ -409,12 +398,19 @@ mod tests {
 
     #[tokio::test]
     async fn test_change_password_increments_token_version() {
-        let store = crate::store::SqliteStore::new("sqlite::memory:").await.unwrap();
+        let store = crate::store::SqliteStore::new("sqlite::memory:")
+            .await
+            .unwrap();
         let password_hash = password::hash_password("old-pass").unwrap();
-        let user = User::new("uid-tv".into(), "tvuser".into(), password_hash, UserRole::User);
+        let user = User::new(
+            "uid-tv".into(),
+            "tvuser".into(),
+            password_hash,
+            UserRole::User,
+        );
         store.create_user(user).await.unwrap();
 
-        let db_user = store.get_user("uid-tv").await.unwrap();
+        let db_user = store.get_user("uid-tv").await.unwrap().unwrap();
         assert_eq!(db_user.token_version, 0);
 
         // Simulate password change + version increment
@@ -424,7 +420,7 @@ mod tests {
         store.update_user(updated_user).await.unwrap();
         store.increment_token_version("uid-tv").await.unwrap();
 
-        let db_user = store.get_user("uid-tv").await.unwrap();
+        let db_user = store.get_user("uid-tv").await.unwrap().unwrap();
         assert_eq!(db_user.token_version, 1);
     }
 }

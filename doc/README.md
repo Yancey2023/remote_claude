@@ -8,6 +8,7 @@ Remote Claude 文档按读者和用途拆分如下：
 - [部署指南](deployment.md)：Docker、持久化、CI/CD 和生产部署。
 - [协议说明](protocol.md)：REST API 与 WebSocket 消息协议。
 - [架构说明](architecture.md)：组件职责、数据流、安全和可靠性设计。
-- [变更记录](../CHANGELOG.md)：版本历史，由 git-cliff 维护。
+- [重构实施记录](refactoring.md)：完整实施范围、开源组件、兼容边界与验证。
+- [变更记录](../CHANGELOG.md)：版本历史，发布前随代码维护。
 
 面向普通用户请先阅读根目录 [README](../README.md)；面向开发代理请阅读根目录 [CLAUDE.md](../CLAUDE.md)。

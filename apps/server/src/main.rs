@@ -3,13 +3,14 @@ mod auth;
 mod config;
 mod error;
 mod models;
+mod network;
+mod services;
 mod store;
+#[cfg(test)]
+mod test_support;
 mod ws;
 
-use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr};
 use std::sync::Arc;
-use tokio::sync::RwLock;
 
 use axum::extract::ws::WebSocketUpgrade;
 use axum::extract::{Path, State};
@@ -64,11 +65,10 @@ async fn main() {
     let web_hub = WebHub::new();
 
     let login_rate_limiter = api::rate_limit::LoginRateLimiter::new(10, 300); // 10 attempts per 5 min per IP
-    let ws_rate_limiter = Arc::new(api::rate_limit::LoginRateLimiter::new(30, 60));   // 30 WS upgrades per min per IP
+    let ws_rate_limiter = Arc::new(api::rate_limit::LoginRateLimiter::new(30, 60)); // 30 WS upgrades per min per IP
     let register_rate_limiter = Arc::new(api::rate_limit::LoginRateLimiter::new(5, 60)); // 5 registration attempts per min per IP
 
-    let state = Arc::new(RwLock::new(AppState {
-        jwt_secret: Arc::new(config.jwt_secret.clone()),
+    let state = Arc::new(AppState {
         config: Arc::new(config.clone()),
         client_hub,
         web_hub,
@@ -76,8 +76,16 @@ async fn main() {
         login_rate_limiter,
         ws_rate_limiter,
         register_rate_limiter,
-        pending_dir_requests: Arc::new(std::sync::Mutex::new(HashMap::new())),
-    }));
+        pending_dir_requests: crate::ws::requests::RequestBroker::default(),
+        shutdown: tokio_util::sync::CancellationToken::new(),
+        tasks: tokio_util::task::TaskTracker::new(),
+    });
+
+    state
+        .session_service()
+        .restore()
+        .await
+        .expect("failed to restore sessions");
 
     // Build router
     let app = api::router()
@@ -94,7 +102,8 @@ async fn main() {
                 cors
             } else {
                 cors.allow_origin(
-                    config.allowed_origin
+                    config
+                        .allowed_origin
                         .parse::<axum::http::HeaderValue>()
                         .map(AllowOrigin::exact)
                         .unwrap_or(AllowOrigin::any()),
@@ -102,7 +111,7 @@ async fn main() {
             }
         })
         .layer(TraceLayer::new_for_http())
-        .with_state(state);
+        .with_state(state.clone());
 
     let addr = format!("{}:{}", config.host, config.port);
     info!("remote-claude-server starting on {}", addr);
@@ -111,44 +120,54 @@ async fn main() {
         .await
         .expect("failed to bind address");
 
+    let shutdown = state.shutdown.clone();
     axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            shutdown.cancel();
+        })
         .await
         .expect("server error");
+    state.tasks.close();
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(10), state.tasks.wait()).await;
+    state.store.pool.close().await;
 }
 
 async fn ws_upgrade(
     ws: WebSocketUpgrade,
     Path(path): Path<String>,
     headers: HeaderMap,
-    State(state): State<Arc<RwLock<AppState>>>,
+    State(state): State<Arc<AppState>>,
 ) -> Response {
-    let client_ip = extract_client_ip(&headers);
+    let client_ip = network::extract_client_ip(&headers);
     let path = format!("/ws/{path}");
 
     // Rate limit WebSocket upgrades per IP (prevents connection flood)
     {
-        let s = state.read().await;
+        let s = &state;
         if !s.ws_rate_limiter.check_and_record(client_ip) {
             return (StatusCode::TOO_MANY_REQUESTS, "too many connections").into_response();
         }
     }
 
     info!(%path, "WebSocket upgrade request");
-    ws.on_upgrade(move |socket| ws::ws_handler(socket, path, client_ip, state))
+    let tracker = state.tasks.clone();
+    ws.on_upgrade(move |socket| async move {
+        let _ = tracker
+            .spawn(ws::ws_handler(socket, path, client_ip, state))
+            .await;
+    })
 }
 
-fn extract_client_ip(headers: &HeaderMap) -> IpAddr {
-    headers
-        .get("X-Forwarded-For")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next().map(|s| s.trim()))
-        .and_then(|s| s.parse::<IpAddr>().ok())
-        .or_else(|| {
-            headers
-                .get("X-Real-IP")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<IpAddr>().ok())
-        })
-        .unwrap_or(IpAddr::V4(Ipv4Addr::new(0, 0, 0, 0)))
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+            .expect("SIGTERM handler");
+        tokio::select! { _=tokio::signal::ctrl_c()=>{}, _=term.recv()=>{} }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
-

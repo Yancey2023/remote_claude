@@ -1,68 +1,46 @@
-use std::collections::HashMap;
-use std::net::IpAddr;
-use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use governor::{DefaultDirectRateLimiter, Quota, RateLimiter};
+use std::{
+    collections::HashMap,
+    net::IpAddr,
+    num::NonZeroU32,
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 
-/// Sliding-window rate limiter keyed by IP address.
+/// Per-IP GCRA limiter. Successful logins can clear their own bucket.
 pub struct LoginRateLimiter {
-    inner: Mutex<Inner>,
-    max_attempts: usize,
+    buckets: Mutex<HashMap<IpAddr, (DefaultDirectRateLimiter, Instant)>>,
+    quota: Quota,
     window: Duration,
 }
 
-struct Inner {
-    /// IP → sorted list of recent attempt timestamps
-    attempts: HashMap<IpAddr, Vec<Instant>>,
-}
-
 impl LoginRateLimiter {
-    /// Create a new limiter allowing `max_attempts` per `window`.
     pub fn new(max_attempts: usize, window_secs: u64) -> Self {
+        let burst = NonZeroU32::new(max_attempts.max(1).min(u32::MAX as usize) as u32).unwrap();
+        let window = Duration::from_secs(window_secs.max(1));
+        let quota = Quota::with_period(window / burst.get())
+            .unwrap()
+            .allow_burst(burst);
         Self {
-            inner: Mutex::new(Inner {
-                attempts: HashMap::new(),
-            }),
-            max_attempts,
-            window: Duration::from_secs(window_secs),
+            buckets: Mutex::new(HashMap::new()),
+            quota,
+            window,
         }
     }
-
-    /// Check if this IP is allowed to attempt a login.
-    /// Returns `true` if under the limit, `false` if rate-limited.
-    /// Records the attempt (only counts against the limit after calling this).
     pub fn check_and_record(&self, ip: IpAddr) -> bool {
-        let mut inner = self.inner.lock().expect("rate limiter lock poisoned");
+        let mut buckets = self.buckets.lock().expect("limiter poisoned");
         let now = Instant::now();
-        let cutoff = now - self.window;
-
-        // Periodically purge stale entries when the map grows large,
-        // preventing unbounded memory growth from many unique IPs.
-        if inner.attempts.len() > 1000 {
-            inner.attempts.retain(|_, attempts| {
-                attempts.retain(|t| *t > cutoff);
-                !attempts.is_empty()
-            });
+        if buckets.len() > 1000 {
+            buckets.retain(|_, (_, seen)| now.duration_since(*seen) < self.window);
         }
-
-        let attempts = inner.attempts.entry(ip).or_default();
-
-        // Remove expired entries outside the window
-        attempts.retain(|t| *t > cutoff);
-
-        // Check limit
-        if attempts.len() >= self.max_attempts {
-            return false;
-        }
-
-        // Record this attempt
-        attempts.push(now);
-        true
+        let (limiter, seen) = buckets
+            .entry(ip)
+            .or_insert_with(|| (RateLimiter::direct(self.quota), now));
+        *seen = now;
+        limiter.check().is_ok()
     }
-
-    /// Clear all recorded attempts for an IP (call on successful login).
     pub fn clear(&self, ip: IpAddr) {
-        let mut inner = self.inner.lock().expect("rate limiter lock poisoned");
-        inner.attempts.remove(&ip);
+        self.buckets.lock().expect("limiter poisoned").remove(&ip);
     }
 }
 

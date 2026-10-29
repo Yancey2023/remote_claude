@@ -28,19 +28,59 @@ struct ConfigFile {
 impl Config {
     /// Load config with priority: config file > env var > hardcoded default.
     /// Missing fields are populated from env vars (or defaults) and saved to the config file.
-    pub fn load() -> Self {
-        Self::migrate_old_config();
-        let path = Self::config_path();
+    pub fn load_at(
+        path: Option<PathBuf>,
+        server: Option<String>,
+        name: Option<String>,
+    ) -> io::Result<Self> {
+        let path = path.unwrap_or_else(Self::config_path);
+        if !path.exists() && env::var("CONFIG_PATH").is_err() && path == Self::config_path() {
+            Self::migrate_to(&path)?;
+        }
+        if server.is_some() || name.is_some() {
+            let mut file = Self::load_file(&path)?;
+            if let Some(server) = server {
+                file.server_url = Some(server);
+            }
+            if let Some(name) = name {
+                file.device_name = Some(name);
+            }
+            Self::save_file(&path, &file)?;
+        }
         Self::load_from(
             &path,
             |name| env::var(name).ok(),
             &mut io::stdin().lock(),
             &mut io::stderr().lock(),
         )
-        .unwrap_or_else(|error| {
-            eprintln!("Client setup failed: {error}");
-            std::process::exit(1);
-        })
+    }
+
+    pub fn reset_credentials(path: Option<PathBuf>) -> io::Result<()> {
+        let path = path.unwrap_or_else(Self::config_path);
+        if !path.exists() && env::var("CONFIG_PATH").is_err() && path == Self::config_path() {
+            Self::migrate_to(&path)?;
+        }
+        let mut file = Self::load_file(&path)?;
+        file.device_name = None;
+        file.client_token = None;
+        Self::save_file(&path, &file)
+    }
+
+    pub fn describe(path: Option<PathBuf>) -> io::Result<String> {
+        let path = path.unwrap_or_else(Self::config_path);
+        let file = Self::load_file(&path)?;
+        Ok(format!(
+            "Config: {}\nServer: {}\nDevice name: {}\nDevice ID: {}\nToken: {}",
+            path.display(),
+            file.server_url.as_deref().unwrap_or("(unset)"),
+            file.device_name.as_deref().unwrap_or("(unset)"),
+            file.device_id.as_deref().unwrap_or("(unset)"),
+            if file.client_token.is_some() {
+                "(configured)"
+            } else {
+                "(unset)"
+            }
+        ))
     }
 
     fn load_from(
@@ -49,7 +89,7 @@ impl Config {
         input: &mut impl BufRead,
         output: &mut impl Write,
     ) -> io::Result<Self> {
-        let mut file_config = Self::load_file(path);
+        let mut file_config = Self::load_file(path)?;
         let mut modified = false;
 
         macro_rules! field_str {
@@ -133,7 +173,7 @@ impl Config {
         };
 
         if modified {
-            Self::save_file(path, &file_config);
+            Self::save_file(path, &file_config)?;
         }
 
         Ok(config)
@@ -174,56 +214,57 @@ impl Config {
         if let Some(path) = override_path {
             return PathBuf::from(path);
         }
-        let exe_dir = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|p| p.to_path_buf()))
-            .unwrap_or_else(|| PathBuf::from("."));
-        exe_dir.join("config").join("remote-claude-client.toml")
+        directories::ProjectDirs::from("cn", "remote-claude", "remote-claude")
+            .map(|dirs| dirs.config_dir().join("remote-claude-client.toml"))
+            .unwrap_or_else(|| PathBuf::from("config/remote-claude-client.toml"))
     }
 
-    /// Migrate old config file name to the new one.
-    /// If `CONFIG_PATH` is explicitly set, skip migration.
-    fn migrate_old_config() {
-        if env::var("CONFIG_PATH").is_ok() {
-            return;
-        }
-        let new_path = Self::config_path();
-        if new_path.exists() {
-            return;
-        }
-        let old_path = new_path.with_file_name("desktop-client.toml");
-        if old_path.exists() {
-            warn!(
-                "Migrating config: {} -> {}",
-                old_path.display(),
-                new_path.display()
-            );
-            if let Some(parent) = new_path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if std::fs::rename(&old_path, &new_path).is_ok() {
-                warn!("Config migrated successfully");
+    fn migrate_to(new_path: &PathBuf) -> io::Result<()> {
+        let exe_dir = env::current_exe()?
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .to_path_buf();
+        for old_path in [
+            exe_dir.join("config/remote-claude-client.toml"),
+            exe_dir.join("config/desktop-client.toml"),
+        ] {
+            if old_path.is_file() && old_path != *new_path {
+                let config = Self::load_file(&old_path)?;
+                Self::save_file(new_path, &config)?;
+                warn!(from=%old_path.display(), to=%new_path.display(), "copied legacy config; original retained");
+                break;
             }
         }
+        Ok(())
     }
 
-    fn load_file(path: &PathBuf) -> ConfigFile {
-        if path.exists() {
-            std::fs::read_to_string(path)
-                .ok()
-                .and_then(|content| toml::from_str(&content).ok())
-                .unwrap_or_default()
-        } else {
-            ConfigFile::default()
+    fn load_file(path: &PathBuf) -> io::Result<ConfigFile> {
+        match std::fs::read_to_string(path) {
+            Ok(content) => toml::from_str(&content)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(ConfigFile::default()),
+            Err(error) => Err(error),
         }
     }
 
-    fn save_file(path: &PathBuf, config: &ConfigFile) {
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
+    fn save_file(path: &PathBuf, config: &ConfigFile) -> io::Result<()> {
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(std::path::Path::new("."));
+        std::fs::create_dir_all(parent)?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.as_file()
+                .set_permissions(std::fs::Permissions::from_mode(0o600))?;
         }
-        let content = toml::to_string_pretty(config).expect("failed to serialize config");
-        let _ = std::fs::write(path, content);
+        let content = toml::to_string_pretty(config).map_err(io::Error::other)?;
+        file.write_all(content.as_bytes())?;
+        file.as_file().sync_all()?;
+        file.persist(path).map_err(|e| e.error)?;
+        Ok(())
     }
 }
 
@@ -269,7 +310,7 @@ mod tests {
         assert_eq!(config.client_token, "test-client-token");
         assert!(Uuid::parse_str(&config.device_id).is_ok());
 
-        let saved = Config::load_file(&file.0);
+        let saved = Config::load_file(&file.0).unwrap();
         assert_eq!(saved.device_name.as_deref(), Some("Work PC"));
         assert_eq!(saved.client_token.as_deref(), Some("test-client-token"));
         assert_eq!(saved.device_id.as_deref(), Some(config.device_id.as_str()));
@@ -344,7 +385,7 @@ mod tests {
         assert!(
             prompts.rfind("name for this device").unwrap() < prompts.find("client token").unwrap()
         );
-        let saved = Config::load_file(&file.0);
+        let saved = Config::load_file(&file.0).unwrap();
         assert_eq!(saved.device_name.as_deref(), Some("Desk"));
         assert_eq!(saved.client_token.as_deref(), Some("new-test-token"));
     }
@@ -367,7 +408,7 @@ mod tests {
         assert!(output.is_empty());
         assert_eq!(config.device_name, "Env PC");
         assert_eq!(config.client_token, "env-test-token");
-        let saved = Config::load_file(&file.0);
+        let saved = Config::load_file(&file.0).unwrap();
         assert_eq!(saved.device_name.as_deref(), Some("Env PC"));
         assert_eq!(saved.client_token.as_deref(), Some("env-test-token"));
     }
@@ -429,5 +470,70 @@ mod tests {
     fn test_config_path_override() {
         let path = Config::config_path_with_override(Some("/tmp/test-client.toml".into()));
         assert_eq!(path, PathBuf::from("/tmp/test-client.toml"));
+    }
+}
+
+#[cfg(test)]
+mod atomic_tests {
+    use super::*;
+    #[test]
+    fn resetting_credentials_preserves_device_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        Config::save_file(
+            &path,
+            &ConfigFile {
+                device_id: Some("stable-id".into()),
+                device_name: Some("old-name".into()),
+                client_token: Some("old-token".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        Config::reset_credentials(Some(path.clone())).unwrap();
+        let config = Config::load_from(
+            &path,
+            |_| None,
+            &mut std::io::Cursor::new(b"new-name\nnew-token\n"),
+            &mut Vec::new(),
+        )
+        .unwrap();
+        assert_eq!(config.device_id, "stable-id");
+        assert_eq!(config.device_name, "new-name");
+        assert_eq!(config.client_token, "new-token");
+    }
+    #[test]
+    fn corrupted_config_is_reported_and_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, "invalid = [").unwrap();
+        assert!(Config::load_from(
+            &path,
+            |_| None,
+            &mut std::io::Cursor::new(b"name\ntoken\n"),
+            &mut Vec::new()
+        )
+        .is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "invalid = [");
+    }
+    #[test]
+    fn atomic_save_replaces_without_exposing_token_in_description() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let file = ConfigFile {
+            device_name: Some("Desk".into()),
+            client_token: Some("do-not-print-this-secret".into()),
+            device_id: Some("stable-device".into()),
+            ..Default::default()
+        };
+        Config::save_file(&path, &file).unwrap();
+        Config::save_file(&path, &file).unwrap();
+        assert_eq!(
+            Config::load_file(&path).unwrap().device_id.as_deref(),
+            Some("stable-device")
+        );
+        let description = Config::describe(Some(path)).unwrap();
+        assert!(description.contains("Desk"));
+        assert!(!description.contains("do-not-print-this-secret"));
     }
 }

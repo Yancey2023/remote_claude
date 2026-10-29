@@ -1,6 +1,6 @@
-use tokio::sync::RwLock;
-use std::sync::Arc;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::Arc;
+use tokio::sync::RwLock;
 use uuid::Uuid;
 
 /// Bidirectional session between a web client and a device client.
@@ -9,6 +9,11 @@ pub struct SessionActor {
     pub id: String,
     pub device_id: String,
     pub user_id: String,
+    pub cwd: Option<String>,
+    pub program: Option<String>,
+    pub phase: remote_claude_protocol::SessionPhase,
+    pub created: std::time::Instant,
+    pub delivery: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl SessionActor {
@@ -17,6 +22,11 @@ impl SessionActor {
             id: Uuid::new_v4().to_string(),
             device_id,
             user_id,
+            cwd: None,
+            program: None,
+            phase: remote_claude_protocol::SessionPhase::Starting,
+            created: std::time::Instant::now(),
+            delivery: Arc::new(tokio::sync::Mutex::new(())),
         }
     }
 }
@@ -35,6 +45,7 @@ struct SessionState {
     actor: SessionActor,
     history_chunks: VecDeque<String>,
     history_bytes: usize,
+    sequence: u64,
 }
 
 impl SessionState {
@@ -43,6 +54,7 @@ impl SessionState {
             actor,
             history_chunks: VecDeque::new(),
             history_bytes: 0,
+            sequence: 0,
         }
     }
 
@@ -55,7 +67,9 @@ impl SessionState {
         self.history_bytes += owned.len();
         self.history_chunks.push_back(owned);
 
-        while self.history_bytes > MAX_HISTORY_BYTES || self.history_chunks.len() > MAX_HISTORY_CHUNKS {
+        while self.history_bytes > MAX_HISTORY_BYTES
+            || self.history_chunks.len() > MAX_HISTORY_CHUNKS
+        {
             if let Some(removed) = self.history_chunks.pop_front() {
                 self.history_bytes = self.history_bytes.saturating_sub(removed.len());
             } else {
@@ -81,6 +95,12 @@ impl SessionRegistry {
         id
     }
 
+    pub async fn set_phase(&self, id: &str, phase: remote_claude_protocol::SessionPhase) {
+        if let Some(session) = self.sessions.write().await.get_mut(id) {
+            session.actor.phase = phase;
+        }
+    }
+
     pub async fn unregister(&self, id: &str) {
         self.sessions.write().await.remove(id);
     }
@@ -89,6 +109,7 @@ impl SessionRegistry {
         self.sessions.read().await.get(id).map(|s| s.actor.clone())
     }
 
+    #[cfg(test)]
     pub async fn append_history(&self, id: &str, chunk: &str) {
         let mut sessions = self.sessions.write().await;
         if let Some(state) = sessions.get_mut(id) {
@@ -96,10 +117,28 @@ impl SessionRegistry {
         }
     }
 
+    pub async fn record_output(&self, id: &str, chunk: &str, sequence: Option<u64>) {
+        if let Some(state) = self.sessions.write().await.get_mut(id) {
+            state.append_history(chunk);
+            if let Some(sequence) = sequence {
+                state.sequence = sequence;
+            }
+        }
+    }
+    pub async fn history_sequence(&self, id: &str) -> u64 {
+        self.sessions
+            .read()
+            .await
+            .get(id)
+            .map(|s| s.sequence)
+            .unwrap_or(0)
+    }
     pub async fn get_history(&self, id: &str) -> Option<String> {
         let chunks: Vec<String> = {
             let sessions = self.sessions.read().await;
-            sessions.get(id).map(|s| s.history_chunks.iter().cloned().collect())?
+            sessions
+                .get(id)
+                .map(|s| s.history_chunks.iter().cloned().collect())?
         };
         let mut out = String::with_capacity(chunks.iter().map(|c| c.len()).sum());
         for c in &chunks {
@@ -110,6 +149,7 @@ impl SessionRegistry {
 
     /// Find and remove all sessions belonging to the given device.
     /// Returns the closed session actors so callers can notify users and close DB records.
+    #[cfg(test)]
     pub async fn unregister_by_device(&self, device_id: &str) -> Vec<SessionActor> {
         let mut sessions = self.sessions.write().await;
         let mut removed = Vec::new();

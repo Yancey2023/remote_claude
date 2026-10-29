@@ -10,11 +10,7 @@ import type {
 import { getConfig } from '../config';
 
 class ApiClient {
-  private async request<T>(
-    method: string,
-    path: string,
-    body?: unknown,
-  ): Promise<T> {
+  private async request<T>(method: string, path: string, body?: unknown): Promise<T> {
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
     };
@@ -49,10 +45,13 @@ class ApiClient {
   }
 
   async verify() {
-    return this.request<{ valid: boolean; user_id: string; username: string; role: string; token: string }>(
-      'POST',
-      '/auth/verify',
-    );
+    return this.request<{
+      valid: boolean;
+      user_id: string;
+      username: string;
+      role: string;
+      token: string;
+    }>('POST', '/auth/verify');
   }
 
   // Devices
@@ -66,7 +65,10 @@ class ApiClient {
 
   // Sessions
   async createSession(deviceId: string, cwd?: string) {
-    return this.request<import('../types/protocol').SessionResponse>('POST', '/sessions', { device_id: deviceId, cwd: cwd ?? null });
+    return this.request<import('../types/protocol').SessionResponse>('POST', '/sessions', {
+      device_id: deviceId,
+      cwd: cwd ?? null,
+    });
   }
 
   async listSessions() {
@@ -108,7 +110,9 @@ class ApiClient {
 
   // Admin - Password Reset
   async resetUserPassword(userId: string, newPassword: string) {
-    return this.request<{ message: string }>('POST', `/admin/users/${userId}/password`, { new_password: newPassword });
+    return this.request<{ message: string }>('POST', `/admin/users/${userId}/password`, {
+      new_password: newPassword,
+    });
   }
 
   // Admin - Device Management
@@ -122,11 +126,17 @@ class ApiClient {
 
   // Admin - Session Management
   async listAllSessions() {
-    return this.request<import('../types/protocol').AdminSessionResponse[]>('GET', '/admin/sessions');
+    return this.request<import('../types/protocol').AdminSessionResponse[]>(
+      'GET',
+      '/admin/sessions',
+    );
   }
 
   async getSessionDetail(id: string) {
-    return this.request<import('../types/protocol').SessionDetailResponse>('GET', `/admin/sessions/${id}`);
+    return this.request<import('../types/protocol').SessionDetailResponse>(
+      'GET',
+      `/admin/sessions/${id}`,
+    );
   }
 
   // Client Tokens
@@ -143,6 +153,13 @@ class ApiClient {
   }
 
   // Downloads
+  async listDownloads() {
+    return this.request<{ files: import('../types/protocol').DownloadFileInfo[] }>(
+      'GET',
+      '/downloads',
+    );
+  }
+
   async fetchDownloadSizes(): Promise<Record<string, number>> {
     return this.request<Record<string, number>>('GET', '/downloads/sizes');
   }

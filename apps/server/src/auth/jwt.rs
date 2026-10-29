@@ -1,14 +1,14 @@
-use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use jsonwebtoken::crypto::rust_crypto::DEFAULT_PROVIDER;
+use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
 use serde::{Deserialize, Serialize};
 
 use crate::models::UserRole;
 
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct Claims {
-    pub sub: String,   // user id
+    pub sub: String, // user id
     pub username: String,
-    pub role: String,  // "Admin" or "User"
+    pub role: String, // "Admin" or "User"
     pub exp: usize,
     pub iat: usize,
     pub token_version: i64,

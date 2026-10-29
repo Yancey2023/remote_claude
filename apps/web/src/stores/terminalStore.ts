@@ -1,10 +1,8 @@
 import { create } from 'zustand';
 import { WebSocketClient } from '../api/ws';
-import { getConfig } from '../config';
-import { translate } from '../i18n';
+import { acquireConnection } from '../api/connection';
 import { useDeviceStore } from './deviceStore';
 import { useSessionStore } from './sessionStore';
-
 interface TerminalState {
   sessionId: string | null;
   deviceId: string | null;
@@ -12,7 +10,13 @@ interface TerminalState {
   wsConnected: boolean;
   ws: WebSocketClient | null;
   error: string | null;
-  connect: (deviceId: string, token: string, existingSessionId: string, cwd?: string, program?: string) => Promise<void>;
+  connect: (
+    deviceId: string,
+    token: string,
+    existingSessionId: string,
+    cwd?: string,
+    program?: string,
+  ) => Promise<void>;
   sendCommand: (cmd: string) => void;
   sendRawInput: (data: string) => void;
   sendResize: (cols: number, rows: number) => void;
@@ -20,6 +24,14 @@ interface TerminalState {
   setWsConnected: (connected: boolean) => void;
 }
 
+let activeToken: string | null = null;
+let cleanup: (() => void) | null = null;
+let pending: {
+  device_id: string;
+  cwd: string | null;
+  program: string | null;
+  request_id: string;
+} | null = null;
 export const useTerminalStore = create<TerminalState>((set, get) => ({
   sessionId: null,
   deviceId: null,
@@ -27,182 +39,113 @@ export const useTerminalStore = create<TerminalState>((set, get) => ({
   wsConnected: false,
   ws: null,
   error: null,
-
-  connect: async (deviceId: string, token: string, existingSessionId: string, cwd?: string, program?: string) => {
-    const prev = get();
-    const existingWs = prev.ws;
-    const sameDevice = !!existingWs && prev.deviceId === deviceId;
-
-    const isNew = existingSessionId === 'new';
-
-    // Fast path: switching sessions on the same device should reuse the WS connection.
-    // This avoids full-page reconnect feel and only refreshes terminal content.
-    if (sameDevice) {
-      if (isNew) {
-        existingWs!.send('create_session', { device_id: deviceId, cwd: cwd ?? null, program: program ?? null });
-        set({ sessionId: null, connected: false, error: null });
-      } else {
-        existingWs!.send('attach_session', { session_id: existingSessionId });
-        set({ sessionId: existingSessionId, connected: true, error: null });
-      }
-      return;
-    }
-
-    if (existingWs) {
-      existingWs.disconnect();
-    }
-
-    try {
-      const cfg = getConfig();
-      const wsUrl = cfg.wsBaseUrl || (
-        import.meta.env.DEV && ['localhost', '127.0.0.1', '::1'].includes(window.location.hostname)
-          ? `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.hostname}:8080/ws/web`
-          : `${window.location.protocol === 'https:' ? 'wss:' : 'ws:'}//${window.location.host}/ws/web`
-      );
-      const ws = new WebSocketClient(wsUrl, token);
-
-      // Handle session creation from server
-      const unsubCreated = ws.on('session_created', (payload) => {
-        const sid = payload.session_id as string;
-        const createdDeviceId = payload.device_id as string | undefined;
-        const serverCwd = payload.cwd as string | undefined;
-        // Keep sidebar session list in sync immediately.
-        useSessionStore.getState().addSessionFromWs({
-          session_id: sid,
-          device_id: createdDeviceId ?? deviceId,
-          cwd: serverCwd,
-        });
-        set({ sessionId: sid, connected: true });
-        // Router path sync is handled in TerminalPage via navigate(...),
-        // so side bar active-state stays in sync with React Router.
-        // Trigger PTY spawn without injecting visible input characters.
-        const serverProgram = payload.program as string | undefined;
-        ws.send('terminal_input', { session_id: sid, data: '', cwd: serverCwd ?? null, program: serverProgram ?? null });
-      });
-
-      // Handle errors
-      const unsubErr = ws.on('error', (payload) => {
-        const msg = payload.message as string;
-        set({ error: `${translate('error')}: ${msg}` });
-      });
-
-      const unsubClosed = ws.on('session_closed', (payload) => {
-        const sid = payload.session_id as string | undefined;
-        if (sid) {
-          useSessionStore.getState().removeSessionFromWs(sid);
-          const state = get();
-          if (state.sessionId === sid) {
-            set({ connected: false, sessionId: null });
+  connect: async (deviceId, token, existingSessionId, cwd, program) => {
+    pending =
+      existingSessionId === 'new'
+        ? {
+            device_id: deviceId,
+            cwd: cwd ?? null,
+            program: program ?? null,
+            request_id: crypto.randomUUID(),
           }
-        }
-      });
-
-      // Track device status — mark session disconnected when device goes offline,
-      // update shared deviceStore, and auto-reconnect when device comes back online
-      const unsubDeviceStatus = ws.on('device_status', (payload) => {
-        const did = payload.device_id as string | undefined;
-        const online = payload.online as boolean | undefined;
-        if (!did || online === undefined) return;
-        // Sync deviceStore for real-time indicator everywhere
-        useDeviceStore.getState().updateDeviceStatus(did, online);
-        const state = get();
-        if (state.deviceId !== did) return;
-        if (!online) {
-          set({ connected: false });
-        } else if (state.sessionId && !state.connected) {
-          // Device came back online — re-attach session
-          ws.send('attach_session', { session_id: state.sessionId });
-          set({ connected: true });
-        }
-      });
-
-      // Track session context for WS reconnect re-attachment
-      let savedReconnect: { sessionId: string; deviceId: string; cwd?: string; program?: string } | null = null;
-
-      ws.onStatus((connected) => {
-        if (!connected) {
-          const s = get();
-          if (s.sessionId && s.deviceId) {
-            savedReconnect = { sessionId: s.sessionId, deviceId: s.deviceId, cwd, program };
-          }
-        }
-        if (connected && savedReconnect) {
-          const ctx = savedReconnect;
-          savedReconnect = null;
-          // Check device status: if the device is known to be offline, don't
-          // claim the session is connected until we get a device_status:online.
-          const device = useDeviceStore.getState().devices.find(d => d.id === ctx.deviceId);
-          const deviceOnline = device?.online ?? true; // assume online if unknown
-          if (ctx.sessionId === 'new') {
-            ws.send('create_session', { device_id: ctx.deviceId, cwd: ctx.cwd ?? null, program: ctx.program ?? null });
-          } else {
-            ws.send('attach_session', { session_id: ctx.sessionId });
-            if (deviceOnline) {
-              set({ sessionId: ctx.sessionId, connected: true });
-            } else {
-              // Device is offline — keep sessionId for re-attach later, but stay disconnected
-              set({ sessionId: ctx.sessionId, connected: false });
-            }
-          }
-        }
-        set({ wsConnected: connected });
-      });
-
-      ws.connect(() => {
-        if (isNew) {
-          // Create session over WS
-          ws.send('create_session', { device_id: deviceId, cwd: cwd ?? null, program: program ?? null });
-        } else {
-          // Reconnect to existing session
-          ws.send('attach_session', { session_id: existingSessionId });
-          set({ sessionId: existingSessionId, connected: true });
-        }
-      });
-
+        : null;
+    const attach = () => {
+      const state = get();
+      if (pending) state.ws?.send('create_session', pending);
+      else if (state.sessionId) state.ws?.send('attach_session', { session_id: state.sessionId });
+    };
+    if (
+      get().ws &&
+      get().deviceId === deviceId &&
+      activeToken === token &&
+      get().ws?.phase !== 'closed'
+    ) {
       set({
-        ws,
-        deviceId,
-        wsConnected: false,
+        sessionId: existingSessionId === 'new' ? null : existingSessionId,
         connected: false,
         error: null,
       });
-    } catch (e) {
-      set({ error: translate('connectFailed') });
+      if (get().ws?.phase === 'ready') attach();
+      return;
     }
+    cleanup?.();
+    activeToken = token;
+    const lease = acquireConnection(token);
+    const ws = lease.client;
+    set({
+      ws,
+      deviceId,
+      sessionId: existingSessionId === 'new' ? null : existingSessionId,
+      connected: false,
+      wsConnected: false,
+      error: null,
+    });
+    const subscriptions = [
+      ws.on('session_created', (payload) => {
+        if (payload.request_id && payload.request_id !== pending?.request_id) return;
+        useSessionStore.getState().addSessionFromWs({
+          session_id: payload.session_id,
+          device_id: payload.device_id,
+          cwd: payload.cwd,
+        });
+        pending = null;
+        set({ sessionId: payload.session_id, connected: true });
+      }),
+      ws.on('session_attached', (payload) => {
+        if (payload.session_id === get().sessionId)
+          set({ connected: payload.state !== 'disconnected', error: null });
+      }),
+      ws.on('session_closed', (payload) => {
+        useSessionStore.getState().removeSessionFromWs(payload.session_id);
+        if (payload.session_id === get().sessionId) set({ connected: false });
+      }),
+      ws.on('device_status', (payload) => {
+        useDeviceStore.getState().updateDeviceStatus(payload.device_id, payload.online);
+        if (get().deviceId !== payload.device_id) return;
+        if (!payload.online) set({ connected: false });
+        else attach();
+      }),
+      ws.on('error', (payload) => {
+        if (payload.request_id && payload.request_id !== pending?.request_id) return;
+        set({ error: payload.message });
+      }),
+      ws.onStatus((ready) => {
+        set({ wsConnected: ready, ...(ready ? {} : { connected: false }) });
+      }),
+      ws.onReady(attach),
+    ];
+    cleanup = () => {
+      subscriptions.forEach((unsubscribe) => unsubscribe());
+      lease.release();
+    };
   },
-
-  sendCommand: (cmd: string) => {
-    const { ws, sessionId, connected } = get();
-    if (!ws || !sessionId || !connected) return;
-    ws.send('command', { session_id: sessionId, command: cmd });
+  sendCommand: (command) => {
+    const s = get();
+    if (s.connected && s.sessionId) s.ws?.send('command', { session_id: s.sessionId, command });
   },
-
-  sendRawInput: (data: string) => {
-    const { ws, sessionId, connected } = get();
-    if (!ws || !sessionId || !connected) return;
-    ws.send('terminal_input', { session_id: sessionId, data, cwd: null });
+  sendRawInput: (data) => {
+    const s = get();
+    if (s.connected && s.sessionId)
+      s.ws?.send('terminal_input', { session_id: s.sessionId, data, cwd: null, program: null });
   },
-
-  sendResize: (cols: number, rows: number) => {
-    const { ws, sessionId, connected } = get();
-    if (!ws || !sessionId || !connected) return;
-    ws.send('terminal_resize', { session_id: sessionId, cols, rows });
+  sendResize: (cols, rows) => {
+    const s = get();
+    if (s.connected && s.sessionId)
+      s.ws?.send('terminal_resize', { session_id: s.sessionId, cols, rows });
   },
-
   disconnect: () => {
-    const { ws } = get();
-    // Don't close session via REST — sessions persist
-    ws?.disconnect();
+    cleanup?.();
+    cleanup = null;
+    pending = null;
+    activeToken = null;
     set({
       sessionId: null,
       deviceId: null,
       connected: false,
       wsConnected: false,
       ws: null,
+      error: null,
     });
   },
-
-  setWsConnected: (connected: boolean) => {
-    set({ wsConnected: connected });
-  },
+  setWsConnected: (connected) => set({ wsConnected: connected }),
 }));

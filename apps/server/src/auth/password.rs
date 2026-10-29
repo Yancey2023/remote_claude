@@ -1,5 +1,32 @@
 use argon2::{password_hash::PasswordHasher, Argon2};
 
+async fn blocking<T: Send + 'static>(
+    operation: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    static LIMIT: std::sync::OnceLock<std::sync::Arc<tokio::sync::Semaphore>> =
+        std::sync::OnceLock::new();
+    let permit = LIMIT
+        .get_or_init(|| std::sync::Arc::new(tokio::sync::Semaphore::new(4)))
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        operation()
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+pub async fn hash_password_async(password: String) -> Result<String, String> {
+    blocking(move || hash_password(&password)).await
+}
+
+pub async fn verify_password_async(password: String, hash: String) -> Result<bool, String> {
+    blocking(move || verify_password(&password, &hash)).await
+}
+
 pub fn hash_password(password: &str) -> Result<String, String> {
     let hash = Argon2::default()
         .hash_password(password.as_bytes())
@@ -8,7 +35,7 @@ pub fn hash_password(password: &str) -> Result<String, String> {
 }
 
 pub fn verify_password(password: &str, hash: &str) -> Result<bool, String> {
-    use argon2::password_hash::{PasswordVerifier, Error};
+    use argon2::password_hash::{Error, PasswordVerifier};
     match Argon2::default().verify_password(password.as_bytes(), hash) {
         Ok(()) => Ok(true),
         Err(Error::PasswordInvalid) => Ok(false),

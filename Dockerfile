@@ -13,6 +13,7 @@ COPY Cargo.lock ./Cargo.lock
 COPY rust-toolchain.toml ./rust-toolchain.toml
 COPY apps/server/Cargo.toml ./apps/server/Cargo.toml
 COPY apps/client/Cargo.toml ./apps/client/Cargo.toml
+COPY package/protocol ./package/protocol
 
 # Build dependencies with dummy main.rs for all workspace members
 RUN mkdir -p apps/server/src apps/client/src && \
@@ -23,6 +24,8 @@ RUN mkdir -p apps/server/src apps/client/src && \
 
 # Copy real source and rebuild (dependencies are cached)
 COPY apps/server/src ./apps/server/src
+COPY apps/server/migrations ./apps/server/migrations
+COPY apps/server/build.rs ./apps/server/build.rs
 RUN mkdir -p apps/client/src && echo "fn main() {}" > apps/client/src/main.rs && \
     touch apps/server/src/main.rs && \
     cargo build --locked -p remote-claude-server --release --target x86_64-unknown-linux-musl && \

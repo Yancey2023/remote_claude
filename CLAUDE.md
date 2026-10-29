@@ -8,7 +8,8 @@
 apps/server/          Rust 中转服务器
 apps/client/          Rust 电脑客户端
 apps/web/             React 前端
-package/shared-types/ 共享 TypeScript 类型
+package/protocol/     共享 Rust 协议和 TS 生成器
+package/shared-types/ 生成的 TypeScript 类型
 Dockerfile            多阶段构建文件
 doc/                  详细项目文档
 ```
@@ -54,3 +55,5 @@ Web 开发服务器默认代理 `/api` 和 `/ws` 到 `localhost:8080`。前端�
 - [文档目录](doc/README.md)
 
 根目录 [README.md](README.md) 面向项目用户，[CHANGELOG.md](CHANGELOG.md) 记录版本历史。
+
+协议源更新后运行 `cargo run -p remote-claude-protocol --bin export`，并使用 `-- --check` 验证。浏览器回归命令见 `doc/development.md`；发布配置使用 cargo-dist 生成，见 `doc/deployment.md`。

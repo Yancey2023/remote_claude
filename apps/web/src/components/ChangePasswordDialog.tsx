@@ -1,3 +1,5 @@
+import { Modal } from './ui/Modal';
+import { Button } from './ui/Button';
 import { useState } from 'react';
 import { apiClient, ApiClientError } from '../api/client';
 import { useI18n, type I18nKey } from '../i18n';
@@ -6,16 +8,6 @@ import { showToast } from './Toast';
 interface Props {
   onClose: () => void;
 }
-
-const overlayStyle: React.CSSProperties = {
-  position: 'fixed',
-  inset: 0,
-  background: 'rgba(0,0,0,0.55)',
-  display: 'flex',
-  alignItems: 'center',
-  justifyContent: 'center',
-  zIndex: 1000,
-};
 
 const dialogStyle: React.CSSProperties = {
   background: '#1a1a2e',
@@ -134,56 +126,52 @@ export function ChangePasswordDialog({ onClose }: Props) {
   };
 
   return (
-    <div style={overlayStyle} onClick={onClose}>
-      <div
-        style={dialogStyle}
-        onClick={(e) => e.stopPropagation()}
-        role="dialog"
-        aria-label={t('changePassword')}
+    <Modal label={t('changePassword')} onClose={onClose} style={dialogStyle}>
+      <h3 style={titleStyle}>{t('changePassword')}</h3>
+      <form
+        onSubmit={handleSubmit}
+        style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}
       >
-        <h3 style={titleStyle}>{t('changePassword')}</h3>
-        <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-          <input
-            style={inputStyle}
-            type="password"
-            placeholder={t('currentPassword')}
-            value={currentPassword}
-            onChange={(e) => setCurrentPassword(e.target.value)}
-            autoFocus
-          />
-          <input
-            style={inputStyle}
-            type="password"
-            placeholder={t('newPassword')}
-            value={newPassword}
-            onChange={(e) => setNewPassword(e.target.value)}
-          />
-          <input
-            style={inputStyle}
-            type="password"
-            placeholder={t('confirmPassword')}
-            value={confirmPassword}
-            onChange={(e) => setConfirmPassword(e.target.value)}
-          />
-          {error && <div style={errorStyle}>{error}</div>}
-          <div style={btnRowStyle}>
-            <button type="button" style={cancelBtnStyle} onClick={onClose}>
-              {t('cancel')}
-            </button>
-            <button
-              type="submit"
-              style={{
-                ...submitBtnStyle,
-                opacity: saving ? 0.5 : 1,
-                cursor: saving ? 'not-allowed' : 'pointer',
-              }}
-              disabled={saving}
-            >
-              {saving ? '...' : t('changePassword')}
-            </button>
-          </div>
-        </form>
-      </div>
-    </div>
+        <input
+          style={inputStyle}
+          type="password"
+          placeholder={t('currentPassword')}
+          value={currentPassword}
+          onChange={(e) => setCurrentPassword(e.target.value)}
+          autoFocus
+        />
+        <input
+          style={inputStyle}
+          type="password"
+          placeholder={t('newPassword')}
+          value={newPassword}
+          onChange={(e) => setNewPassword(e.target.value)}
+        />
+        <input
+          style={inputStyle}
+          type="password"
+          placeholder={t('confirmPassword')}
+          value={confirmPassword}
+          onChange={(e) => setConfirmPassword(e.target.value)}
+        />
+        {error && <div style={errorStyle}>{error}</div>}
+        <div style={btnRowStyle}>
+          <Button type="button" style={cancelBtnStyle} onClick={onClose}>
+            {t('cancel')}
+          </Button>
+          <Button
+            type="submit"
+            style={{
+              ...submitBtnStyle,
+              opacity: saving ? 0.5 : 1,
+              cursor: saving ? 'not-allowed' : 'pointer',
+            }}
+            disabled={saving}
+          >
+            {saving ? '...' : t('changePassword')}
+          </Button>
+        </div>
+      </form>
+    </Modal>
   );
 }

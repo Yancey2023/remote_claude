@@ -1,8 +1,8 @@
 import { NavLink, Outlet, useLocation, useNavigate, useParams } from 'react-router-dom';
 import { Suspense, useEffect, useState } from 'react';
 import { useAuthStore } from '../stores/authStore';
-import { useSessionStore } from '../stores/sessionStore';
-import { useDeviceStore } from '../stores/deviceStore';
+import { useSessionStore, useSessionPolling } from '../stores/sessionStore';
+import { useDeviceStore, useDevicePolling } from '../stores/deviceStore';
 import { ToastContainer } from './Toast';
 import { ConnectionOverlay } from './ConnectionOverlay';
 import { ChangePasswordDialog } from './ChangePasswordDialog';
@@ -231,12 +231,17 @@ const styles: Record<string, React.CSSProperties> = {
 };
 
 export function Layout() {
+  useDevicePolling();
+  useSessionPolling();
   const { locale, setLocale, t } = useI18n();
   const logout = useAuthStore((s) => s.logout);
   const user = useAuthStore((s) => s.user);
   const location = useLocation();
   const navigate = useNavigate();
-  const { id: deviceId, sessionId: activeSessionId } = useParams<{ id: string; sessionId: string }>();
+  const { id: deviceId, sessionId: activeSessionId } = useParams<{
+    id: string;
+    sessionId: string;
+  }>();
   const devices = useDeviceStore((s) => s.devices);
   const fetchSessions = useSessionStore((s) => s.fetchSessions);
   const isMobile = useIsMobile(900);
@@ -255,10 +260,6 @@ export function Layout() {
 
   useEffect(() => {
     fetchSessions();
-    const interval = setInterval(() => {
-      if (!document.hidden) fetchSessions();
-    }, getConfig().devicePollIntervalMs);
-    return () => clearInterval(interval);
   }, [fetchSessions]);
 
   useEffect(() => {
@@ -314,7 +315,9 @@ export function Layout() {
           width: isMobile ? 'min(82vw, 320px)' : styles.sidebar.width,
           maxWidth: '100vw',
           paddingTop: isMobile ? 'max(0.75rem, env(safe-area-inset-top))' : styles.sidebar.padding,
-          paddingBottom: isMobile ? 'max(0.75rem, env(safe-area-inset-bottom))' : styles.sidebar.padding,
+          paddingBottom: isMobile
+            ? 'max(0.75rem, env(safe-area-inset-bottom))'
+            : styles.sidebar.padding,
           transform: isMobile ? (sidebarOpen ? 'translateX(0)' : 'translateX(-105%)') : 'none',
           transition: isMobile ? 'transform 0.2s ease' : undefined,
           boxShadow: isMobile && sidebarOpen ? '0 10px 40px rgba(0, 0, 0, 0.5)' : undefined,
@@ -324,7 +327,7 @@ export function Layout() {
         <div style={styles.brandCard}>
           <div style={styles.brandTitle}>{t('appName')}</div>
           <div style={styles.brandMeta}>
-            {deviceId ? (currentDevice?.name || deviceId) : t('devices')}
+            {deviceId ? currentDevice?.name || deviceId : t('devices')}
           </div>
         </div>
         <nav style={styles.nav}>
@@ -402,10 +405,7 @@ export function Layout() {
               <span className="btn-label">{t('changePassword')}</span>
             </button>
           )}
-          <button
-            onClick={handleLogout}
-            style={styles.logoutBtn}
-          >
+          <button onClick={handleLogout} style={styles.logoutBtn}>
             <span className="btn-label">{t('logout')}</span>
           </button>
         </div>
@@ -415,7 +415,11 @@ export function Layout() {
         {isMobile && (
           <div style={styles.topbar}>
             <div style={styles.topbarLeft}>
-              <button style={styles.menuBtn} onClick={() => setSidebarOpen(true)} aria-label="Open menu">
+              <button
+                style={styles.menuBtn}
+                onClick={() => setSidebarOpen(true)}
+                aria-label="Open menu"
+              >
                 <span className="btn-icon-label">☰</span>
               </button>
               <div style={styles.topbarTitleWrap}>
@@ -438,7 +442,9 @@ export function Layout() {
         )}
         <ConnectionOverlay />
         <div style={styles.content}>
-          <Suspense fallback={null}><Outlet /></Suspense>
+          <Suspense fallback={null}>
+            <Outlet />
+          </Suspense>
         </div>
       </div>
       <ToastContainer />

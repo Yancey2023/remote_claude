@@ -91,7 +91,7 @@ const translations = {
     tokenCopy: 'Copy',
     tokenCopied: 'Copied!',
     noTokens: 'No tokens yet. Click "Generate Token" to create one.',
-    tokenGenerated: 'Token generated! Copy it now — you won\'t see it again.',
+    tokenGenerated: "Token generated! Copy it now — you won't see it again.",
     tokenGenerateFailed: 'Failed to generate token',
     tokenCopyFailed: 'Failed to copy',
     tokenDelete: 'Revoke',
@@ -170,18 +170,22 @@ const translations = {
     downloads: 'Downloads',
     downloadClient: 'Download Client',
     downloadTitle: 'Download Desktop Client',
-    downloadDescription: 'Download the desktop client binary for your platform and connect it to this server.',
+    downloadLoadFailed: 'Could not load available downloads. Please refresh.',
+    downloadEmpty: 'No client downloads have been published yet.',
+    downloadDescription:
+      'Download the desktop client binary for your platform and connect it to this server.',
     downloadPlatform: 'Platform',
     downloadVersion: 'Version',
     downloadArch: 'Architecture',
     downloadSize: 'Size',
     downloadCommand: 'Command',
     downloadFile: 'Download',
-    noDownloads: 'No client binaries available. Place them in the server\'s downloads directory.',
+    noDownloads: "No client binaries available. Place them in the server's downloads directory.",
     fetchDownloadsFailed: 'Failed to list available downloads',
     downloadHelpTitle: 'How to use',
     downloadHelpStep0: 'Select the operating system and architecture of the target device.',
-    downloadHelpStep1: 'Copy and run this command on the target device to download and start the client. No web login is required:',
+    downloadHelpStep1:
+      'Copy and run this command on the target device to download and start the client. No web login is required:',
     downloadHelpRun: './remote-claude-client',
     downloadHelpStep2: 'Enter a name for this device when prompted.',
     downloadHelpStep3: 'Enter the client token when prompted. Generate a new token from the',
@@ -364,6 +368,8 @@ const translations = {
     downloads: '下载',
     downloadClient: '下载客户端',
     downloadTitle: '下载桌面客户端',
+    downloadLoadFailed: '无法加载下载列表，请刷新重试。',
+    downloadEmpty: '尚未发布可下载的客户端。',
     downloadDescription: '下载桌面客户端二进制文件，并将其连接到本服务器。',
     downloadPlatform: '平台',
     downloadVersion: '版本',
@@ -399,7 +405,8 @@ const translations = {
 export type I18nKey = keyof typeof translations.en;
 
 function detectInitialLocale(): Locale {
-  const fromStorage = typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_KEY) : null;
+  const fromStorage =
+    typeof localStorage !== 'undefined' ? localStorage.getItem(STORAGE_KEY) : null;
   if (fromStorage === 'zh' || fromStorage === 'en') return fromStorage;
   const lang = (typeof navigator !== 'undefined' ? navigator.language : 'en').toLowerCase();
   return lang.startsWith('zh') ? 'zh' : 'en';

@@ -7,4 +7,3 @@ pub struct ClientToken {
     pub user_id: String,
     pub device_id: Option<String>,
 }
-

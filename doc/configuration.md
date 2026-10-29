@@ -23,7 +23,7 @@ downloads_dir = "./downloads"
 |---|---|---|
 | `admin_user` | `ADMIN_USER` | `admin` |
 | `admin_pass` | `ADMIN_PASS` | `admin123` |
-| `jwt_secret` | `JWT_SECRET` | 开发环境密钥 |
+| `jwt_secret` | `JWT_SECRET` | 首次运行生成随机值并持久化 |
 | `host` | `HOST` | `0.0.0.0` |
 | `port` | `PORT` | `8080` |
 | `database_url` | `DATABASE_URL` | `sqlite:data.db?mode=rwc` |
@@ -35,25 +35,38 @@ downloads_dir = "./downloads"
 
 ## 客户端
 
-配置文件：`{exe_dir}/config/remote-claude-client.toml`。
+默认使用平台用户配置目录（由 `directories::ProjectDirs` 解析），不再要求程序安装目录可写。例如 Windows 为 `%APPDATA%\remote-claude\remote-claude\config\remote-claude-client.toml`，Linux 为 `$XDG_CONFIG_HOME/remote-claude/remote-claude-client.toml`（缺省 `~/.config`），macOS 为 `~/Library/Application Support/cn.remote-claude.remote-claude/remote-claude-client.toml`。可用 `remote-claude-client config` 查看实际路径，或用 `--config` / `CONFIG_PATH` 指定。
+
+新路径不存在且没有显式指定配置路径时，自动从可执行文件旁的 `config/remote-claude-client.toml` 或 `config/desktop-client.toml` 复制配置；保留设备 ID、令牌和原文件。
 
 ```toml
 server_url = "ws://127.0.0.1:8080/ws/client"
 device_name = "my-pc"
-client_version = "0.1.0"
 max_retry_delay_secs = 60
 ```
 
 | 字段 | 环境变量 | 默认值 |
 |---|---|---|
-| `server_url` | `SERVER_URL` | `ws://127.0.0.1:8080/ws/client` |
+| `server_url` | `SERVER_URL` | `wss://www.yanceymc.cn/remote_claude/ws/client` |
 | `client_token` | `CLIENT_TOKEN` | 首次启动时交互输入 |
 | `device_name` | `DEVICE_NAME` | 首次启动时先交互输入设备名 |
 | `device_id` | 无 | 自动生成 UUID 并保存，无需手动输入 |
-| `client_version` | `CLIENT_VERSION` | `0.1.0` |
+| `client_version` | 无 | 编译时包版本，不使用配置中的历史值 |
 | `max_retry_delay_secs` | `MAX_RETRY_DELAY_SECS` | `60` |
 
 首次启动未预设配置时，依次输入 **设备名 → 客户端令牌**。空输入会要求重新输入；设备 ID 自动生成，无需另填设备号。设备名、令牌和设备 ID 会保存到配置文件，后续启动不再重复询问。已有配置或环境变量提供的非空字段会直接使用，仅提示缺失项；空白设备名或令牌视为缺失。
+
+
+```bash
+remote-claude-client init --server wss://example.com/ws/client
+remote-claude-client run
+remote-claude-client config
+remote-claude-client init --reset
+```
+
+`--server` 和 `--name` 显式更新所选配置文件；`init --reset` 清空名称和令牌后重新按顺序询问，保留设备 ID。`config` 只显示令牌是否已配置，不输出令牌本身。未指定子命令时等同 `run`。
+
+客户端和服务器配置使用同目录临时文件、同步写入和原子替换；Unix 文件权限为 `0600`。读取损坏配置或保存失败会明确报错，不会静默覆盖已有凭据。客户端被拒绝注册时返回非零退出状态，可用 `init --reset` 重新配置。
 
 Windows 下 `.cmd`、`.bat` 或无扩展名命令会通过 `cmd.exe /D /C` 启动。
 

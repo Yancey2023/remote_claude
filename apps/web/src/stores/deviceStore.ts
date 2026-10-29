@@ -1,47 +1,63 @@
-import { create } from 'zustand';
+import { getConfig } from '../config';
+import { useQuery } from '@tanstack/react-query';
 import { apiClient } from '../api/client';
+import { queryClient } from '../api/query';
 import type { DeviceResponse } from '../types/protocol';
 import { translate } from '../i18n';
-
-interface DeviceState {
-  devices: DeviceResponse[];
-  loading: boolean;
-  error: string | null;
-  fetchDevices: () => Promise<void>;
-  deleteDevice: (deviceId: string) => Promise<void>;
-  updateDeviceStatus: (deviceId: string, online: boolean) => void;
-}
-
-export const useDeviceStore = create<DeviceState>((set, get) => ({
-  devices: [],
-  loading: false,
-  error: null,
-
+const key = ['devices'] as const;
+const empty: DeviceResponse[] = [];
+const options = { queryKey: key, queryFn: () => apiClient.listDevices() };
+const actions = {
   fetchDevices: async () => {
-    set((s) => ({ loading: s.devices.length === 0, error: null }));
     try {
-      const devices = await apiClient.listDevices();
-      set({ devices, loading: false });
-    } catch (e) {
-      set({ error: translate('fetchDevicesFailed'), loading: false });
-    }
+      await queryClient.fetchQuery({ ...options, staleTime: 0 });
+    } catch {}
   },
-
-  deleteDevice: async (deviceId: string) => {
-    set({ error: null });
-    try {
-      await apiClient.deleteDevice(deviceId);
-      const devices = get().devices.filter((d) => d.id !== deviceId);
-      set({ devices });
-    } catch (e) {
-      set({ error: translate('deleteDeviceFailed') });
-    }
-  },
-
-  updateDeviceStatus: (deviceId: string, online: boolean) => {
-    const devices = get().devices.map((d) =>
-      d.id === deviceId ? { ...d, online } : d,
+  deleteDevice: async (id: string) => {
+    await apiClient.deleteDevice(id);
+    queryClient.setQueryData<DeviceResponse[]>(key, (data) =>
+      (data ?? []).filter((d) => d.id !== id),
     );
-    set({ devices });
   },
-}));
+  updateDeviceStatus: (id: string, online: boolean) => {
+    queryClient.setQueryData<DeviceResponse[]>(key, (data) =>
+      (data ?? []).map((d) => (d.id === id ? { ...d, online } : d)),
+    );
+  },
+};
+function state() {
+  const query = queryClient.getQueryState<DeviceResponse[]>(key);
+  const devices = query?.data ?? empty;
+  return {
+    devices,
+    loading: query?.fetchStatus === 'fetching' && !devices.length,
+    error: query?.error ? translate('fetchDevicesFailed') : null,
+    ...actions,
+  };
+}
+export const useDeviceStore = Object.assign(
+  function useDevices<T>(selector: (view: ReturnType<typeof state>) => T): T {
+    useQuery(options, queryClient);
+    return selector(state());
+  },
+  {
+    getState: state,
+    setState: (patch: Partial<ReturnType<typeof state>>) => {
+      if (patch.error === null && patch.devices?.length === 0)
+        queryClient.removeQueries({ queryKey: key });
+      else if (patch.devices) queryClient.setQueryData(key, patch.devices);
+      if (patch.loading === false) void queryClient.cancelQueries({ queryKey: key });
+    },
+  },
+);
+
+export function useDevicePolling() {
+  useQuery(
+    {
+      ...options,
+      refetchInterval: getConfig().devicePollIntervalMs || 5000,
+      refetchIntervalInBackground: false,
+    },
+    queryClient,
+  );
+}

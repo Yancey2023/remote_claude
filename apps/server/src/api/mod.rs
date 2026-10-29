@@ -8,11 +8,10 @@ pub mod tokens;
 
 use axum::{routing::get, Router};
 use std::sync::Arc;
-use tokio::sync::RwLock;
 
 use crate::ws::AppState;
 
-pub fn router() -> Router<Arc<RwLock<AppState>>> {
+pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/health", get(health))
         .nest("/api/auth", auth::router())

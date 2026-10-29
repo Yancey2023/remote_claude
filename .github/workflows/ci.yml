@@ -25,12 +25,14 @@ jobs:
             remote-claude-server:
               - 'apps/server/**'
               - 'package/shared-types/**'
+              - 'package/protocol/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
               - '.github/workflows/ci.yml'
             remote-claude-client:
               - 'apps/client/**'
+              - 'package/protocol/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
@@ -38,6 +40,7 @@ jobs:
             web-ui:
               - 'apps/web/**'
               - 'package/shared-types/**'
+              - 'package/protocol/**'
               - 'pnpm-lock.yaml'
               - 'pnpm-workspace.yaml'
               - 'package.json'
@@ -135,10 +138,40 @@ jobs:
         run: pnpm exec tsc --noEmit
 
       - name: Build
-        run: |
-          VERSION=$(grep '^version' ../client/Cargo.toml | head -1 | cut -d'"' -f2)
-          export VITE_CLIENT_VERSION="$VERSION"
-          pnpm build
+        run: pnpm build
 
       - name: Run tests
         run: pnpm test
+
+  protocol:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: cargo fmt --all --check
+      - run: cargo test --locked -p remote-claude-protocol
+      - run: cargo run --locked -p remote-claude-protocol --bin export -- --check
+
+  browser:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: pnpm/action-setup@v6.1.0
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version-file: '.node-version'
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: cargo build --locked -p remote-claude-server
+      - run: pnpm --filter @remote-claude/client exec playwright install --with-deps chromium
+      - run: pnpm --filter @remote-claude/client test:e2e
+      - uses: actions/upload-artifact@v7.0.2
+        if: failure()
+        with:
+          name: browser-traces
+          path: apps/web/test-results/
+
+  client-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: cargo test --locked -p remote-claude-client

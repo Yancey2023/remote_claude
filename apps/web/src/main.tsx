@@ -1,3 +1,5 @@
+import { QueryClientProvider } from '@tanstack/react-query';
+import { queryClient } from './api/query';
 import React from 'react';
 import ReactDOM from 'react-dom/client';
 import { BrowserRouter } from 'react-router-dom';
@@ -8,9 +10,11 @@ const root = document.getElementById('root');
 if (!root) throw new Error('root element not found');
 
 ReactDOM.createRoot(root).render(
-  <ErrorBoundary>
-    <BrowserRouter basename={BASE_URL}>
-      <App />
-    </BrowserRouter>
-  </ErrorBoundary>,
+  <QueryClientProvider client={queryClient}>
+    <ErrorBoundary>
+      <BrowserRouter basename={BASE_URL}>
+        <App />
+      </BrowserRouter>
+    </ErrorBoundary>
+  </QueryClientProvider>,
 );

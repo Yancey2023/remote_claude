@@ -6,7 +6,8 @@
 apps/server/             Rust 中转服务器（axum + tokio + sqlx）
 apps/client/             Rust 电脑客户端（tokio-tungstenite）
 apps/web/                React + TypeScript + Vite + xterm.js
-package/shared-types/    共享 TypeScript 类型
+package/protocol/        Rust 协议和 TS 生成器
+package/shared-types/    生成的 TypeScript 类型
 Dockerfile               多阶段构建文件
 .github/workflows/       CI/CD 工作流
 doc/                     项目文档
@@ -60,3 +61,21 @@ cd apps/web && pnpm test
 - 修改完成后先运行受影响项目的测试，再运行必要的全量检查。
 - 保持接口、配置字段和协议文档与实现一致。
 - 提交信息使用清晰的 Conventional Commits 格式。
+
+## 协议与浏览器回归
+
+在仓库根目录运行：
+
+```bash
+cargo test --workspace --locked
+cargo run --locked -p remote-claude-protocol --bin export -- --check
+pnpm --filter @remote-claude/client test
+pnpm build
+cargo build --locked -p remote-claude-server
+pnpm --filter @remote-claude/client exec playwright install chromium
+pnpm --filter @remote-claude/client test:e2e
+```
+
+浏览器测试自动启动 `127.0.0.1:18089` 的内存数据库服务器和 `127.0.0.1:15173` 的前端，使用临时凭据和模拟设备，不需要真实 Claude。端口占用时拒绝复用现有服务。Linux CI 用 `playwright install --with-deps chromium` 安装浏览器系统依赖。Windows PTY 测试只运行 `cmd.exe` 回显，模拟光标位置应答并检查 EOF，不启动实际 AI 工具。
+
+改动协议后先生成再检查 TS；不要手改 generated.ts。手写前端代码使用项目固定的 Prettier，Rust 使用 `cargo fmt --all`。新数据库变更增加迁移文件，不改已发布迁移的校验和。

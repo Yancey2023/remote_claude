@@ -1,3 +1,4 @@
+import { useResource } from '../api/useResource';
 import { useEffect, useState, useCallback } from 'react';
 import { useDeviceStore } from '../stores/deviceStore';
 import { DeviceCard } from '../components/DeviceCard';
@@ -12,6 +13,7 @@ function maskToken(token: string): string {
   return token.slice(0, 8) + '...' + token.slice(-4);
 }
 
+const loadTokens = () => apiClient.listTokens();
 export function DeviceListPage() {
   const { t } = useI18n();
   const devices = useDeviceStore((s) => s.devices);
@@ -21,34 +23,20 @@ export function DeviceListPage() {
   const isMobile = useIsMobile(900);
 
   // Token state
-  const [tokens, setTokens] = useState<TokenResponse[]>([]);
-  const [tokensLoading, setTokensLoading] = useState(false);
+  const {
+    data: tokens,
+    loading: tokensLoading,
+    failed: tokensFailed,
+    refresh: fetchTokens,
+  } = useResource('tokens', loadTokens);
   const [tokenError, setTokenError] = useState<string | null>(null);
   const [newToken, setNewToken] = useState<string | null>(null);
   const [generating, setGenerating] = useState(false);
   const [copiedIndex, setCopiedIndex] = useState<number | null>(null);
 
-  const fetchTokens = useCallback(async () => {
-    setTokensLoading(true);
-    setTokenError(null);
-    try {
-      const list = await apiClient.listTokens();
-      setTokens(list);
-    } catch {
-      setTokenError(translate('tokenGenerateFailed'));
-    } finally {
-      setTokensLoading(false);
-    }
-  }, []);
-
   useEffect(() => {
-    fetchDevices();
-    fetchTokens();
-    const interval = setInterval(() => {
-      if (!document.hidden) fetchDevices();
-    }, getConfig().devicePollIntervalMs);
-    return () => clearInterval(interval);
-  }, [fetchDevices, fetchTokens]);
+    void fetchDevices();
+  }, [fetchDevices]);
 
   const handleGenerate = async () => {
     setGenerating(true);
@@ -71,8 +59,7 @@ export function DeviceListPage() {
     setTokenError(null);
     try {
       await apiClient.deleteToken(token);
-      const list = await apiClient.listTokens();
-      setTokens(list);
+      await fetchTokens();
     } catch {
       setTokenError(translate('tokenDeleteFailed'));
     }
@@ -97,7 +84,14 @@ export function DeviceListPage() {
   };
 
   return (
-    <div style={{ padding: isMobile ? '0.9rem 0.75rem' : '1.5rem', overflow: 'auto', flex: 1, minWidth: 0 }}>
+    <div
+      style={{
+        padding: isMobile ? '0.9rem 0.75rem' : '1.5rem',
+        overflow: 'auto',
+        flex: 1,
+        minWidth: 0,
+      }}
+    >
       {/* Token Section */}
       <div
         style={{
@@ -108,7 +102,14 @@ export function DeviceListPage() {
           marginBottom: '1.5rem',
         }}
       >
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '0.75rem' }}>
+        <div
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            marginBottom: '0.75rem',
+          }}
+        >
           <h3 style={{ margin: 0, fontSize: isMobile ? '1rem' : '1.1rem', color: '#e0e0e0' }}>
             {t('tokens')}
           </h3>
@@ -130,8 +131,10 @@ export function DeviceListPage() {
           </button>
         </div>
 
-        {tokenError && (
-          <div style={{ color: '#e74c3c', fontSize: '0.82rem', marginBottom: '0.5rem' }}>{tokenError}</div>
+        {(tokenError || tokensFailed) && (
+          <div style={{ color: '#e74c3c', fontSize: '0.82rem', marginBottom: '0.5rem' }}>
+            {tokenError ?? t('tokenGenerateFailed')}
+          </div>
         )}
 
         {newToken && (
@@ -184,7 +187,9 @@ export function DeviceListPage() {
 
         {/* Token list */}
         {tokensLoading && tokens.length === 0 && (
-          <p style={{ color: '#666', fontSize: '0.85rem', margin: '0.5rem 0' }}>{t('loadingDevices')}</p>
+          <p style={{ color: '#666', fontSize: '0.85rem', margin: '0.5rem 0' }}>
+            {t('loadingDevices')}
+          </p>
         )}
 
         {!tokensLoading && tokens.length === 0 && !newToken && (
@@ -240,8 +245,12 @@ export function DeviceListPage() {
                     opacity: 0.5,
                     flexShrink: 0,
                   }}
-                  onMouseEnter={(e) => { (e.currentTarget as HTMLElement).style.opacity = '1'; }}
-                  onMouseLeave={(e) => { (e.currentTarget as HTMLElement).style.opacity = '0.5'; }}
+                  onMouseEnter={(e) => {
+                    (e.currentTarget as HTMLElement).style.opacity = '1';
+                  }}
+                  onMouseLeave={(e) => {
+                    (e.currentTarget as HTMLElement).style.opacity = '0.5';
+                  }}
                 >
                   <span className="btn-icon-label">✕</span>
                 </button>
@@ -252,7 +261,13 @@ export function DeviceListPage() {
       </div>
 
       {/* Device list */}
-      <h2 style={{ margin: '0 0 1.1rem', fontSize: isMobile ? '1.1rem' : '1.25rem', color: '#e0e0e0' }}>
+      <h2
+        style={{
+          margin: '0 0 1.1rem',
+          fontSize: isMobile ? '1.1rem' : '1.25rem',
+          color: '#e0e0e0',
+        }}
+      >
         {t('devices')}
       </h2>
 
@@ -270,15 +285,9 @@ export function DeviceListPage() {
         </div>
       )}
 
-      {loading && devices.length === 0 && (
-        <p style={{ color: '#666' }}>{t('loadingDevices')}</p>
-      )}
+      {loading && devices.length === 0 && <p style={{ color: '#666' }}>{t('loadingDevices')}</p>}
 
-      {!loading && devices.length === 0 && (
-        <p style={{ color: '#666' }}>
-          {t('noDevices')}
-        </p>
-      )}
+      {!loading && devices.length === 0 && <p style={{ color: '#666' }}>{t('noDevices')}</p>}
 
       <div
         style={{

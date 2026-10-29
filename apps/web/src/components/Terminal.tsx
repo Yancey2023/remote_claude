@@ -10,7 +10,7 @@ interface Props {
 }
 
 export interface TerminalHandle {
-  write: (data: string) => void;
+  write: (data: string | Uint8Array, callback?: () => void) => void;
   writeln: (data: string) => void;
   clear: () => void;
   scrollLines: (count: number) => void;
@@ -41,9 +41,10 @@ export const Terminal = forwardRef<TerminalHandle, Props>(
     };
 
     useImperativeHandle(ref, () => ({
-      write: (data: string) => xtermRef.current?.write(data),
+      write: (data: string | Uint8Array, callback?: () => void) =>
+        xtermRef.current?.write(data, callback),
       writeln: (data: string) => xtermRef.current?.writeln(data),
-      clear: () => xtermRef.current?.clear(),
+      clear: () => xtermRef.current?.reset(),
       scrollLines: (count: number) => xtermRef.current?.scrollLines(count),
       scrollByLines: (count: number) => {
         const term = xtermRef.current;
@@ -64,7 +65,8 @@ export const Terminal = forwardRef<TerminalHandle, Props>(
         fontSize: 14,
         // Use a resilient cross-platform monospace stack to avoid blocked local font lookups
         // (e.g. Firefox privacy levels blocking Cascadia Code) and keep terminal rendering stable.
-        fontFamily: "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace",
+        fontFamily:
+          "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, 'Liberation Mono', 'Courier New', monospace",
         lineHeight: 1.25,
         theme: {
           background: '#1a1a2e',
@@ -96,7 +98,11 @@ export const Terminal = forwardRef<TerminalHandle, Props>(
       // Delay fit to let xterm.js fully initialize the renderer
       const fitRaf = requestAnimationFrame(() => {
         if (disposed) return;
-        try { fitAddon.fit(); } catch { /* ignore */ }
+        try {
+          fitAddon.fit();
+        } catch {
+          /* ignore */
+        }
         reportSize();
       });
 
@@ -106,13 +112,16 @@ export const Terminal = forwardRef<TerminalHandle, Props>(
       });
 
       const handleResize = () => {
-        try { fitAddon.fit(); } catch { /* ignore */ }
+        try {
+          fitAddon.fit();
+        } catch {
+          /* ignore */
+        }
         reportSize();
       };
       window.addEventListener('resize', handleResize);
-      const resizeObserver = typeof ResizeObserver !== 'undefined'
-        ? new ResizeObserver(() => handleResize())
-        : null;
+      const resizeObserver =
+        typeof ResizeObserver !== 'undefined' ? new ResizeObserver(() => handleResize()) : null;
       resizeObserver?.observe(terminalRef.current);
 
       xtermRef.current = term;

@@ -1,38 +1,37 @@
-use axum::{routing::{delete, post}, extract::Path, Json, Router};
-use serde::Serialize;
+use axum::{
+    extract::Path,
+    routing::{delete, post},
+    Json, Router,
+};
+
 use std::sync::Arc;
-use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::auth::extractor::AuthUser;
 use crate::error::AppError;
 use crate::ws::AppState;
 
-pub fn router() -> Router<Arc<RwLock<AppState>>> {
+pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/", post(generate_token).get(list_tokens))
         .route("/{token}", delete(revoke_token))
 }
 
-#[derive(Serialize)]
-pub struct TokenResponse {
-    pub token: String,
-    pub created_at: i64,
-}
+pub use remote_claude_protocol::TokenResponse;
 
 /// Create a registration token bound to the authenticated user.
 async fn generate_token(
-    state: axum::extract::State<Arc<RwLock<AppState>>>,
+    state: axum::extract::State<Arc<AppState>>,
     user: AuthUser,
 ) -> Result<Json<TokenResponse>, AppError> {
     let token = Uuid::new_v4().to_string();
 
-    let state = state.read().await;
+    let state = &state;
     state
         .store
         .create_client_token(&token, &user.user_id)
         .await
-        .map_err(|e| AppError::Internal(e))?;
+        .map_err(AppError::from)?;
 
     Ok(Json(TokenResponse {
         token,
@@ -42,12 +41,12 @@ async fn generate_token(
 
 /// List registration tokens owned by the authenticated user.
 async fn list_tokens(
-    state: axum::extract::State<Arc<RwLock<AppState>>>,
+    state: axum::extract::State<Arc<AppState>>,
     user: AuthUser,
-) -> Json<Vec<TokenResponse>> {
-    let state = state.read().await;
-    let tokens = state.store.list_client_tokens(&user.user_id).await;
-    Json(
+) -> Result<Json<Vec<TokenResponse>>, AppError> {
+    let state = &state;
+    let tokens = state.store.list_client_tokens(&user.user_id).await?;
+    Ok(Json(
         tokens
             .into_iter()
             .map(|t| TokenResponse {
@@ -55,21 +54,21 @@ async fn list_tokens(
                 created_at: t.created_at,
             })
             .collect(),
-    )
+    ))
 }
 
 /// Revoke a registration token owned by the authenticated user.
 async fn revoke_token(
-    state: axum::extract::State<Arc<RwLock<AppState>>>,
+    state: axum::extract::State<Arc<AppState>>,
     user: AuthUser,
     Path(token): Path<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let state = state.read().await;
+    let state = &state;
     state
         .store
         .delete_client_token(&token, &user.user_id)
         .await
-        .map_err(|e| AppError::NotFound(e))?;
+        .map_err(AppError::from)?;
 
     Ok(Json(serde_json::json!({ "message": "token revoked" })))
 }

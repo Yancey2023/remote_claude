@@ -11,8 +11,22 @@ vi.mock('../api/client', () => ({
 }));
 
 const baseSessions = [
-  { id: 's1', device_id: 'd1', device_name: null, user_id: 'u1', created_at: 1000, cwd: 'C:\\repo\\a' },
-  { id: 's2', device_id: 'd1', device_name: null, user_id: 'u1', created_at: 1001, cwd: 'C:\\repo\\b' },
+  {
+    id: 's1',
+    device_id: 'd1',
+    device_name: null,
+    user_id: 'u1',
+    created_at: 1000,
+    cwd: 'C:\\repo\\a',
+  },
+  {
+    id: 's2',
+    device_id: 'd1',
+    device_name: null,
+    user_id: 'u1',
+    created_at: 1001,
+    cwd: 'C:\\repo\\b',
+  },
 ];
 
 beforeEach(() => {
@@ -53,9 +67,7 @@ describe('sessionStore', () => {
   });
 
   it('sets loading=true on initial fetch when no sessions', async () => {
-    vi.mocked(apiClient.listSessions).mockImplementationOnce(
-      () => new Promise(() => {}),
-    );
+    vi.mocked(apiClient.listSessions).mockImplementationOnce(() => new Promise(() => {}));
 
     useSessionStore.getState().fetchSessions();
     expect(useSessionStore.getState().loading).toBe(true);
@@ -64,7 +76,10 @@ describe('sessionStore', () => {
   });
 
   it('creates session and refreshes list', async () => {
-    vi.mocked(apiClient.createSession).mockResolvedValueOnce({ session_id: 's2', ws_url: '/ws/web' });
+    vi.mocked(apiClient.createSession).mockResolvedValueOnce({
+      session_id: 's2',
+      ws_url: '/ws/web',
+    });
     vi.mocked(apiClient.listSessions).mockResolvedValueOnce(baseSessions);
 
     const created = await useSessionStore.getState().createSession('d1', 'C:\\repo\\b');
@@ -75,13 +90,10 @@ describe('sessionStore', () => {
     expect(useSessionStore.getState().sessions).toHaveLength(2);
   });
 
-  it('returns null and sets error when create fails', async () => {
+  it('propagates create failures to the caller', async () => {
     vi.mocked(apiClient.createSession).mockRejectedValueOnce(new Error('create failed'));
 
-    const created = await useSessionStore.getState().createSession('d1');
-
-    expect(created).toBeNull();
-    expect(useSessionStore.getState().error).toBe('failed to create session');
+    await expect(useSessionStore.getState().createSession('d1')).rejects.toThrow('create failed');
   });
 
   it('deletes session from store', async () => {

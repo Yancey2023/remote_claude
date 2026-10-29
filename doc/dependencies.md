@@ -60,7 +60,7 @@
 | Rust | 1.99.1，固定在 `rust-toolchain.toml`，Docker 使用 `rust:1.99.1-trixie` |
 | Node.js | 26.12.1，固定在 `.node-version`，前端 CI 与部署构建共用 |
 | pnpm | 12.15.0，固定在根 `package.json` 的 `packageManager` |
-| git-cliff | 2.14.2，发布工作流固定版本 |
+| cargo-dist | 0.33.0，生成安装器及 Release 工作流 |
 | Debian | 当前稳定系列 13（trixie），运行镜像 `debian:trixie-slim` |
 
 Node 最低支持范围与 jsdom 30 一致：`^22.22.2 || ^24.15.0 || >=26.0.0`；本次使用 Node 26.12.1 验证。pnpm 12 的锁文件同时记录包管理器与项目依赖，必须使用项目指定的 pnpm 安装。
@@ -81,7 +81,6 @@ Node 最低支持范围与 jsdom 30 一致：`^22.22.2 || ^24.15.0 || >=26.0.0`�
 | [dorny/paths-filter](https://github.com/dorny/paths-filter/releases/tag/v4.0.3) | v4.0.3 |
 | [easingthemes/ssh-deploy](https://github.com/easingthemes/ssh-deploy/releases/tag/v6.0.1) | v6.0.1 |
 | [pnpm/action-setup](https://github.com/pnpm/action-setup/releases/tag/v6.1.0) | v6.1.0 |
-| [softprops/action-gh-release](https://github.com/softprops/action-gh-release/releases/tag/v3.0.3) | v3.0.3 |
 
 SSH 部署步骤改用新版文档中的 `with` 输入。前端 CI 的客户端版本读取路径按其 `apps/web` 工作目录修正。工具链、包管理器及 registry 配置变更已加入工作流路径过滤。
 
@@ -220,3 +219,11 @@ SSH 部署步骤改用新版文档中的 `with` 输入。前端 CI 的客户端�
 - actionlint 1.7.12：四个 GitHub Actions 工作流静态校验。
 - 修复配置路径测试共享修改 CONFIG_PATH 导致的并发竞态，配置读取优先级不变。
 - 本机为 Windows，未执行 Docker 镜像构建、远程部署或 Linux/macOS/ARM64 原生构建；对应产物仍需由 GitHub Actions 验证。
+
+## 重构新增依赖（2026-10-29）
+
+新增依赖均核对官方 registry 的稳定版：Rust `ts-rs 12.0.1`、`tokio-util 0.7.20`、`axum-extra 0.12.6`、`governor 0.10.4`、`thiserror 2.0.21`、`clap 4.6.7`、`directories 6.0.0`、`tempfile 3.27.0`、`base64 0.23.1`；前端 `@tanstack/react-query 5.105.0`、`zod 4.6.7`，测试工具 `@playwright/test 1.64.1`、`prettier 3.9.10`。锁文件同步更新，另将可兼容的间接依赖 `ctutils` 更新到 `0.4.7`。
+
+发布工作流通过 cargo-dist 的版本覆盖配置复用当前 checkout/upload-artifact/download-artifact 固定版本，避免生成器默认版本落后。旧版基础设施的自动 changelog 提交步骤由已提交 changelog 的发布方式替代，移除了该步骤专用的 git-cliff 和 action-gh-release。
+
+以上新增库分别替代自定义限流、手动 cookie 拆分、手工参数解析、平台目录拼接、直接覆盖配置、手抄协议类型和页面数据副本；不额外引入大型后端框架或全套 UI 组件库。其余无法跨越上游兼容声明的旧依赖分支仍按上文保留。

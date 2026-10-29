@@ -1,74 +1,81 @@
-import { create } from 'zustand';
+import { getConfig } from '../config';
+import { useQuery } from '@tanstack/react-query';
 import { apiClient } from '../api/client';
+import { queryClient } from '../api/query';
 import type { SessionInfo } from '../types/protocol';
 import { translate } from '../i18n';
-
-interface SessionState {
-  sessions: SessionInfo[];
-  loading: boolean;
-  error: string | null;
-  fetchSessions: () => Promise<void>;
-  createSession: (deviceId: string, cwd?: string) => Promise<SessionInfo | null>;
-  deleteSession: (sessionId: string) => Promise<void>;
-  addSessionFromWs: (info: { session_id: string; device_id: string; cwd?: string }) => void;
-  removeSessionFromWs: (sessionId: string) => void;
-}
-
-export const useSessionStore = create<SessionState>((set, get) => ({
-  sessions: [],
-  loading: false,
-  error: null,
-
+const key = ['sessions'] as const;
+const empty: SessionInfo[] = [];
+const options = { queryKey: key, queryFn: () => apiClient.listSessions() };
+const actions = {
   fetchSessions: async () => {
-    set((s) => ({ loading: s.sessions.length === 0, error: null }));
     try {
-      const sessions = await apiClient.listSessions();
-      set({ sessions, loading: false });
-    } catch (e) {
-      set({ error: translate('fetchSessionsFailed'), loading: false });
-    }
+      await queryClient.fetchQuery({ ...options, staleTime: 0 });
+    } catch {}
   },
-
   createSession: async (deviceId: string, cwd?: string) => {
-    set({ error: null });
-    try {
-      const res = await apiClient.createSession(deviceId, cwd);
-      // Refresh list to include the new session
-      const sessions = await apiClient.listSessions();
-      set({ sessions });
-      return sessions.find((s) => s.id === res.session_id) || null;
-    } catch (e) {
-      set({ error: translate('createSessionFailed') });
-      return null;
-    }
+    const result = await apiClient.createSession(deviceId, cwd);
+    await actions.fetchSessions();
+    return state().sessions.find((s) => s.id === result.session_id) ?? null;
   },
+  deleteSession: async (id: string) => {
+    await apiClient.closeSession(id);
+    queryClient.setQueryData<SessionInfo[]>(key, (data) => (data ?? []).filter((s) => s.id !== id));
+  },
+  addSessionFromWs: (info: { session_id: string; device_id: string; cwd?: string }) => {
+    queryClient.setQueryData<SessionInfo[]>(key, (data) => {
+      const previous = data ?? [];
+      if (previous.some((s) => s.id === info.session_id)) return previous;
+      return [
+        ...previous,
+        {
+          id: info.session_id,
+          device_id: info.device_id,
+          device_name: null,
+          user_id: '',
+          created_at: Date.now() / 1000,
+          cwd: info.cwd ?? null,
+        },
+      ];
+    });
+    void queryClient.invalidateQueries({ queryKey: key });
+  },
+  removeSessionFromWs: (id: string) =>
+    queryClient.setQueryData<SessionInfo[]>(key, (data) => (data ?? []).filter((s) => s.id !== id)),
+};
+function state() {
+  const query = queryClient.getQueryState<SessionInfo[]>(key);
+  const sessions = query?.data ?? empty;
+  return {
+    sessions,
+    loading: query?.fetchStatus === 'fetching' && !sessions.length,
+    error: query?.error ? translate('fetchSessionsFailed') : null,
+    ...actions,
+  };
+}
+export const useSessionStore = Object.assign(
+  function useSessions<T>(selector: (view: ReturnType<typeof state>) => T): T {
+    useQuery(options, queryClient);
+    return selector(state());
+  },
+  {
+    getState: state,
+    setState: (patch: Partial<ReturnType<typeof state>>) => {
+      if (patch.error === null && patch.sessions?.length === 0)
+        queryClient.removeQueries({ queryKey: key });
+      else if (patch.sessions) queryClient.setQueryData(key, patch.sessions);
+      if (patch.loading === false) void queryClient.cancelQueries({ queryKey: key });
+    },
+  },
+);
 
-  deleteSession: async (sessionId: string) => {
-    set({ error: null });
-    try {
-      await apiClient.closeSession(sessionId);
-      const sessions = get().sessions.filter((s) => s.id !== sessionId);
-      set({ sessions });
-    } catch (e) {
-      set({ error: translate('deleteSessionFailed') });
-    }
-  },
-
-  addSessionFromWs: (info) => {
-    const existing = get().sessions.find((s) => s.id === info.session_id);
-    if (existing) return;
-    const newSession: SessionInfo = {
-      id: info.session_id,
-      device_id: info.device_id,
-      device_name: null,
-      user_id: '',
-      created_at: Date.now() / 1000,
-      cwd: info.cwd ?? null,
-    };
-    set({ sessions: [...get().sessions, newSession] });
-  },
-
-  removeSessionFromWs: (sessionId: string) => {
-    set({ sessions: get().sessions.filter((s) => s.id !== sessionId) });
-  },
-}));
+export function useSessionPolling() {
+  useQuery(
+    {
+      ...options,
+      refetchInterval: getConfig().devicePollIntervalMs || 5000,
+      refetchIntervalInBackground: false,
+    },
+    queryClient,
+  );
+}

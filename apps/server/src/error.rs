@@ -1,13 +1,7 @@
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde::Serialize;
-
-#[derive(Debug, Serialize)]
-pub struct ApiError {
-    pub code: String,
-    pub message: String,
-}
+pub use remote_claude_protocol::ApiError;
 
 #[derive(Debug)]
 pub enum AppError {
@@ -18,6 +12,34 @@ pub enum AppError {
     Conflict(String),
     Internal(String),
     TooManyRequests(String),
+}
+
+impl std::fmt::Display for AppError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for AppError {}
+
+impl From<String> for AppError {
+    fn from(message: String) -> Self {
+        Self::Internal(message)
+    }
+}
+
+impl From<crate::store::StoreError> for AppError {
+    fn from(error: crate::store::StoreError) -> Self {
+        use crate::store::StoreError;
+        match error {
+            StoreError::NotFound(message) => Self::NotFound(message.into()),
+            StoreError::Conflict(message) => Self::Conflict(message.into()),
+            other => {
+                tracing::error!(error = %other, "database operation failed");
+                Self::Internal("database operation failed".into())
+            }
+        }
+    }
 }
 
 impl AppError {
@@ -119,24 +141,47 @@ mod tests {
 
     #[test]
     fn test_code_str_values() {
-        assert_eq!(AppError::Unauthorized("".into()).code_str(), "ERR_UNAUTHORIZED");
+        assert_eq!(
+            AppError::Unauthorized("".into()).code_str(),
+            "ERR_UNAUTHORIZED"
+        );
         assert_eq!(AppError::Forbidden("".into()).code_str(), "ERR_FORBIDDEN");
         assert_eq!(AppError::NotFound("".into()).code_str(), "ERR_NOT_FOUND");
-        assert_eq!(AppError::BadRequest("".into()).code_str(), "ERR_BAD_REQUEST");
+        assert_eq!(
+            AppError::BadRequest("".into()).code_str(),
+            "ERR_BAD_REQUEST"
+        );
         assert_eq!(AppError::Conflict("".into()).code_str(), "ERR_CONFLICT");
         assert_eq!(AppError::Internal("".into()).code_str(), "ERR_INTERNAL");
-        assert_eq!(AppError::TooManyRequests("".into()).code_str(), "ERR_TOO_MANY_REQUESTS");
+        assert_eq!(
+            AppError::TooManyRequests("".into()).code_str(),
+            "ERR_TOO_MANY_REQUESTS"
+        );
     }
 
     #[test]
     fn test_message_returns_inner_string() {
-        assert_eq!(AppError::Unauthorized("access denied".into()).message(), "access denied");
-        assert_eq!(AppError::Forbidden("forbidden area".into()).message(), "forbidden area");
+        assert_eq!(
+            AppError::Unauthorized("access denied".into()).message(),
+            "access denied"
+        );
+        assert_eq!(
+            AppError::Forbidden("forbidden area".into()).message(),
+            "forbidden area"
+        );
         assert_eq!(AppError::NotFound("missing".into()).message(), "missing");
-        assert_eq!(AppError::BadRequest("bad input".into()).message(), "bad input");
+        assert_eq!(
+            AppError::BadRequest("bad input".into()).message(),
+            "bad input"
+        );
         assert_eq!(AppError::Conflict("conflict".into()).message(), "conflict");
-        assert_eq!(AppError::Internal("server error".into()).message(), "server error");
-        assert_eq!(AppError::TooManyRequests("rate limited".into()).message(), "rate limited");
+        assert_eq!(
+            AppError::Internal("server error".into()).message(),
+            "server error"
+        );
+        assert_eq!(
+            AppError::TooManyRequests("rate limited".into()).message(),
+            "rate limited"
+        );
     }
 }
-

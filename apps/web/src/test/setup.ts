@@ -1,17 +1,31 @@
+import { queryClient } from '../api/query';
+import { resetConnections } from '../api/connection';
 import '@testing-library/jest-dom';
-import { afterEach, vi } from 'vitest';
+import { beforeEach, afterEach, vi } from 'vitest';
 
 // ── Global mocks ────────────────────────────────────────────
 // jsdom's localStorage requires a valid origin; on CI it may come
 // through as a non-function value.  Provide a proper Storage shim.
 class MockStorage {
   private _data = new Map<string, string>();
-  getItem(k: string) { return this._data.get(k) ?? null; }
-  setItem(k: string, v: string) { this._data.set(k, v); }
-  removeItem(k: string) { this._data.delete(k); }
-  clear() { this._data.clear(); }
-  get length() { return this._data.size; }
-  key(n: number) { return [...this._data.keys()][n] ?? null; }
+  getItem(k: string) {
+    return this._data.get(k) ?? null;
+  }
+  setItem(k: string, v: string) {
+    this._data.set(k, v);
+  }
+  removeItem(k: string) {
+    this._data.delete(k);
+  }
+  clear() {
+    this._data.clear();
+  }
+  get length() {
+    return this._data.size;
+  }
+  key(n: number) {
+    return [...this._data.keys()][n] ?? null;
+  }
 }
 const mockStorage = new MockStorage();
 Object.defineProperty(globalThis, 'localStorage', { value: mockStorage, writable: false });
@@ -49,9 +63,9 @@ globalThis.WebSocket = MockWebSocket as unknown as typeof WebSocket;
 // Prevent real HTTP requests. Individual tests override fetch with
 // their own mocks — this is only a safety net so that any test that
 // forgets to mock will fail fast with a clear message.
-const defaultFetch = vi.fn().mockRejectedValue(
-  new Error('network not available — mock fetch in your test'),
-);
+const defaultFetch = vi
+  .fn()
+  .mockRejectedValue(new Error('network not available — mock fetch in your test'));
 globalThis.fetch = defaultFetch;
 
 // ── Global cleanup ──────────────────────────────────────────
@@ -62,4 +76,17 @@ afterEach(() => {
   } else {
     globalThis.WebSocket = MockWebSocket as unknown as typeof WebSocket;
   }
+});
+
+beforeEach(() => {
+  queryClient.clear();
+  queryClient.setDefaultOptions({
+    queries: { retry: false, staleTime: 0, gcTime: 0 },
+    mutations: { retry: false },
+  });
+  resetConnections();
+});
+afterEach(() => {
+  resetConnections();
+  queryClient.clear();
 });

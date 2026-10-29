@@ -1,3 +1,4 @@
+import { showToast } from '../components/Toast';
 import { memo, useCallback, useEffect, useMemo, useState } from 'react';
 import { useParams, useNavigate, useSearchParams } from 'react-router-dom';
 import { useDeviceStore } from '../stores/deviceStore';
@@ -87,14 +88,41 @@ export function SessionListPage() {
     return result;
   }, [deviceSessions]);
 
-  const handleDelete = useCallback((sessionId: string) => {
-    deleteSession(sessionId);
-  }, [deleteSession]);
+  const handleDelete = useCallback(
+    (sessionId: string) => {
+      void deleteSession(sessionId).catch(() => showToast(t('deleteSessionFailed'), 'error'));
+    },
+    [deleteSession],
+  );
 
   return (
-    <div style={{ padding: isMobile ? '0.9rem 0.75rem' : '1.5rem', overflow: 'auto', flex: 1, minWidth: 0 }}>
-      <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem', flexWrap: 'wrap', marginBottom: '1.1rem' }}>
-        <h2 style={{ margin: 0, fontSize: isMobile ? '1.1rem' : '1.25rem', color: '#e0e0e0', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+    <div
+      style={{
+        padding: isMobile ? '0.9rem 0.75rem' : '1.5rem',
+        overflow: 'auto',
+        flex: 1,
+        minWidth: 0,
+      }}
+    >
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          gap: '0.6rem',
+          flexWrap: 'wrap',
+          marginBottom: '1.1rem',
+        }}
+      >
+        <h2
+          style={{
+            margin: 0,
+            fontSize: isMobile ? '1.1rem' : '1.25rem',
+            color: '#e0e0e0',
+            minWidth: 0,
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+          }}
+        >
           {device?.name || deviceId}
         </h2>
         <span

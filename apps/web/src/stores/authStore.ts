@@ -1,3 +1,5 @@
+import { queryClient } from '../api/query';
+import { resetConnections } from '../api/connection';
 import { create } from 'zustand';
 import { apiClient } from '../api/client';
 import { translate } from '../i18n';
@@ -27,6 +29,8 @@ export const useAuthStore = create<AuthState>((set) => ({
   login: async (username: string, password: string) => {
     set({ loading: true, error: null });
     try {
+      resetConnections();
+      queryClient.clear();
       const res = await apiClient.login({ username, password });
       // Token kept in memory for WS auth; server also sets HttpOnly cookie for REST API
       set({
@@ -41,6 +45,8 @@ export const useAuthStore = create<AuthState>((set) => ({
   },
 
   logout: () => {
+    resetConnections();
+    queryClient.clear();
     set({ token: null, user: null });
     apiClient.logout().catch(() => {});
   },

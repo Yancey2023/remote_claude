@@ -52,7 +52,12 @@ mod tests {
 
     #[test]
     fn test_new_user() {
-        let user = User::new("id-1".into(), "alice".into(), "hash123".into(), UserRole::User);
+        let user = User::new(
+            "id-1".into(),
+            "alice".into(),
+            "hash123".into(),
+            UserRole::User,
+        );
         assert_eq!(user.id, "id-1");
         assert_eq!(user.username, "alice");
         assert_eq!(user.password_hash, "hash123");
@@ -62,7 +67,12 @@ mod tests {
 
     #[test]
     fn test_new_admin() {
-        let user = User::new("id-2".into(), "root".into(), "hash456".into(), UserRole::Admin);
+        let user = User::new(
+            "id-2".into(),
+            "root".into(),
+            "hash456".into(),
+            UserRole::Admin,
+        );
         assert_eq!(user.role, UserRole::Admin);
     }
 

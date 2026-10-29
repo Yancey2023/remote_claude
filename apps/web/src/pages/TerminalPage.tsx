@@ -30,7 +30,7 @@ export function TerminalPage() {
   const terminalRef = useRef<TerminalHandle>(null);
   const terminalSizeRef = useRef<{ cols: number; rows: number } | null>(null);
   const suppressInputRef = useRef(false);
-  const replayReleaseTimerRef = useRef<number | null>(null);
+  const sequencesRef = useRef(new Map<string, number>());
   const displayedSessionId = activeSessionId ?? sessionId;
   const isMobile = useIsMobile(900);
 
@@ -48,15 +48,14 @@ export function TerminalPage() {
     if (cwd) params.set('cwd', cwd);
     if (program && program !== 'claude') params.set('program', program);
     const qs = params.toString();
-    navigate(`/devices/${deviceId}/sessions/${activeSessionId}${qs ? '?' + qs : ''}`, { replace: true });
+    navigate(`/devices/${deviceId}/sessions/${activeSessionId}${qs ? '?' + qs : ''}`, {
+      replace: true,
+    });
   }, [deviceId, sessionId, activeSessionId, cwd, program, navigate]);
 
   // Close WS only when leaving terminal page.
   useEffect(() => {
     return () => {
-      if (replayReleaseTimerRef.current !== null) {
-        window.clearTimeout(replayReleaseTimerRef.current);
-      }
       disconnect();
     };
   }, [disconnect]);
@@ -65,31 +64,27 @@ export function TerminalPage() {
   useEffect(() => {
     if (!ws) return;
     const unsub = ws.on('result_chunk', (payload) => {
-      let chunk = payload.chunk as string;
-      const done = payload.done as boolean;
-      const sid = payload.session_id as string;
-      const replay = Boolean(payload.replay);
+      let chunk = payload.chunk;
+      const { done, session_id: sid, replay, sequence, data_base64 } = payload;
       if (sid !== displayedSessionId) return;
+      if (!replay && sequence !== undefined) {
+        if (sequence <= (sequencesRef.current.get(sid) ?? 0)) return;
+        sequencesRef.current.set(sid, sequence);
+      }
       const term = terminalRef.current;
-      if (term && chunk) {
+      if (term && (replay || chunk || data_base64)) {
         if (replay) {
-          // Replay can include historical CSI queries (e.g. ESC[6n) that would cause
-          // xterm to emit automatic replies like ESC[4;1R into onData.
-          // Strip these query sequences and suppress transient emulator replies.
+          if (sequence !== undefined) sequencesRef.current.set(sid, sequence);
           suppressInputRef.current = true;
-          chunk = chunk
-            .split('\x1b[6n').join('')
-            .split('\x1b[?6n').join('');
-        }
-        term.write(chunk);
-        if (replay) {
-          if (replayReleaseTimerRef.current !== null) {
-            window.clearTimeout(replayReleaseTimerRef.current);
-          }
-          replayReleaseTimerRef.current = window.setTimeout(() => {
+          term.clear();
+          chunk = chunk.split('\x1b[6n').join('').split('\x1b[?6n').join('');
+          term.write(chunk, () => {
             suppressInputRef.current = false;
-            replayReleaseTimerRef.current = null;
-          }, 80);
+          });
+        } else if (data_base64) {
+          term.write(Uint8Array.from(atob(data_base64), (character) => character.charCodeAt(0)));
+        } else {
+          term.write(chunk);
         }
       }
       if (done) {
@@ -98,7 +93,7 @@ export function TerminalPage() {
     });
 
     const unsubErr = ws.on('error', (payload) => {
-      const msg = payload.message as string;
+      const msg = payload.message;
       terminalRef.current?.writeln(`\r\n\x1b[1;31m${t('terminalErrorPrefix')}: ${msg}\x1b[0m`);
     });
 
@@ -155,7 +150,9 @@ export function TerminalPage() {
   }, [connected, sendResize]);
 
   return (
-    <div style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0, padding: 0 }}>
+    <div
+      style={{ display: 'flex', flexDirection: 'column', height: '100%', minHeight: 0, padding: 0 }}
+    >
       <div
         style={{
           display: 'flex',
@@ -192,7 +189,15 @@ export function TerminalPage() {
             flex: 1,
           }}
         >
-          <span style={{ color: '#e0e0e0', fontSize: '0.9rem', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+          <span
+            style={{
+              color: '#e0e0e0',
+              fontSize: '0.9rem',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+            }}
+          >
             {deviceName || deviceId || ''}
           </span>
           {!isMobile && (
@@ -211,7 +216,13 @@ export function TerminalPage() {
             }}
           />
           <span style={{ color: '#666', fontSize: '0.8rem', whiteSpace: 'nowrap' }}>
-            {deviceOnline === false ? t('deviceOffline') : connected ? t('connected') : error ? t('error') : t('disconnected')}
+            {deviceOnline === false
+              ? t('deviceOffline')
+              : connected
+                ? t('connected')
+                : error
+                  ? t('error')
+                  : t('disconnected')}
           </span>
         </div>
         {isMobile && (
@@ -230,7 +241,15 @@ export function TerminalPage() {
         )}
       </div>
 
-      <div style={{ flex: 1, minHeight: 0, padding: isMobile ? '0.35rem' : '0.5rem', overflow: 'hidden', position: 'relative' }}>
+      <div
+        style={{
+          flex: 1,
+          minHeight: 0,
+          padding: isMobile ? '0.35rem' : '0.5rem',
+          overflow: 'hidden',
+          position: 'relative',
+        }}
+      >
         <Terminal
           key={displayedSessionId ?? 'pending'}
           ref={terminalRef}

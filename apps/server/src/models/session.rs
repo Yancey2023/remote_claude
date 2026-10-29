@@ -12,6 +12,10 @@ pub struct Session {
     pub created_at: i64,
     pub closed: bool,
     pub cwd: Option<String>,
+    #[serde(default)]
+    pub program: Option<String>,
+    #[serde(default)]
+    pub state: String,
 }
 
 impl Session {
@@ -25,6 +29,8 @@ impl Session {
             created_at: chrono::Utc::now().timestamp(),
             closed: false,
             cwd,
+            program: None,
+            state: "starting".into(),
         }
     }
 }

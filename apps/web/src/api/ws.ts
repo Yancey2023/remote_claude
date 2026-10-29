@@ -1,110 +1,115 @@
 import { getConfig } from '../config';
-
-type MessageHandler = (data: Record<string, unknown>) => void;
-type StatusHandler = (connected: boolean) => void;
-
+import type { WebEvent, WebRequest } from '@remote-claude/shared-types';
+import { parseWebEvent } from './messages';
+export type ConnectionPhase = 'connecting' | 'authenticating' | 'ready' | 'reconnecting' | 'closed';
+type Payload<T extends WebEvent['type']> = Extract<WebEvent, { type: T }>['payload'];
+type Handler = (payload: never) => void;
 export class WebSocketClient {
   private ws: WebSocket | null = null;
-  private url: string;
-  private token: string;
-  private handlers = new Map<string, Set<MessageHandler>>();
-  private statusHandlers = new Set<StatusHandler>();
-  private reconnectDelay: number;
-  private maxReconnectDelay: number;
-  private closed = false;
-
-  constructor(url: string, token: string) {
-    const cfg = getConfig();
-    this.url = url;
-    this.token = token;
-    this.reconnectDelay = cfg.wsReconnectDelayMs;
-    this.maxReconnectDelay = cfg.wsMaxReconnectDelayMs;
-  }
-
+  private handlers = new Map<string, Set<Handler>>();
+  private statuses = new Set<(ready: boolean) => void>();
+  private readyHandlers = new Set<() => void>();
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private authTimer: ReturnType<typeof setTimeout> | null = null;
+  private stopped = true;
+  private delay = getConfig().wsReconnectDelayMs;
+  phase: ConnectionPhase = 'closed';
+  constructor(
+    private url: string,
+    private token: string,
+  ) {}
   connect(onReady?: () => void) {
-    this.closed = false;
-    this.doConnect(onReady);
+    if (onReady) this.onReady(onReady);
+    if (!this.stopped) return;
+    this.stopped = false;
+    this.open();
   }
-
-  private doConnect(onReady?: () => void) {
-    if (this.closed) return;
-
-    const ws = new WebSocket(this.url);
-    this.ws = ws;
-
-    ws.onopen = () => {
-      this.reconnectDelay = getConfig().wsReconnectDelayMs;
-      this.notifyStatus(true);
-
-      // Authenticate
-      ws.send(JSON.stringify({
-        type: 'auth',
-        payload: { token: this.token },
-      }));
-
-      // Notify caller that WS is open and auth has been sent
-      onReady?.();
+  onReady(handler: () => void) {
+    this.readyHandlers.add(handler);
+    if (this.phase === 'ready')
+      queueMicrotask(() => {
+        if (this.readyHandlers.has(handler)) handler();
+      });
+    return () => {
+      this.readyHandlers.delete(handler);
     };
-
-    ws.onmessage = (event) => {
+  }
+  private open() {
+    if (this.stopped) return;
+    this.phase = 'connecting';
+    const url = new URL(this.url, window.location.href);
+    url.protocol = url.protocol === 'https:' || url.protocol === 'wss:' ? 'wss:' : 'ws:';
+    const socket = new WebSocket(url.href);
+    this.ws = socket;
+    socket.onopen = () => {
+      if (this.ws !== socket || this.stopped) return;
+      this.phase = 'authenticating';
+      socket.send(JSON.stringify({ type: 'auth', payload: { token: this.token } }));
+      this.authTimer = setTimeout(() => socket.close(), 10_000);
+    };
+    socket.onmessage = (event) => {
+      if (this.ws !== socket || this.stopped) return;
+      let message: WebEvent;
       try {
-        const msg = JSON.parse(event.data);
-        const type = msg.type as string;
-        const payload = msg.payload as Record<string, unknown>;
-        const handlers = this.handlers.get(type);
-        if (handlers) {
-          handlers.forEach((h) => h(payload));
-        }
-      } catch (e) {
-        console.error('failed to parse ws message:', e);
+        message = parseWebEvent(JSON.parse(event.data));
+      } catch {
+        return;
       }
+      if (message.type === 'auth_ok') {
+        if (this.authTimer) clearTimeout(this.authTimer);
+        this.phase = 'ready';
+        this.delay = getConfig().wsReconnectDelayMs;
+        this.statuses.forEach((handler) => handler(true));
+        this.readyHandlers.forEach((handler) => handler());
+      }
+      if (message.type === 'error' && this.phase === 'authenticating') {
+        this.handlers.get('error')?.forEach((handler) => handler(message.payload as never));
+        this.disconnect();
+        return;
+      }
+      this.handlers.get(message.type)?.forEach((handler) => handler(message.payload as never));
     };
-
-    ws.onclose = () => {
-      this.notifyStatus(false);
-      this.scheduleReconnect();
+    socket.onclose = () => {
+      if (this.ws !== socket) return;
+      if (this.authTimer) clearTimeout(this.authTimer);
+      this.ws = null;
+      this.statuses.forEach((handler) => handler(false));
+      if (this.stopped) return;
+      this.phase = 'reconnecting';
+      this.timer = setTimeout(() => this.open(), this.delay * (0.75 + Math.random() / 2));
+      this.delay = Math.min(this.delay * 2, getConfig().wsMaxReconnectDelayMs);
     };
-
-    ws.onerror = (e) => {
-      console.error('ws error:', e);
-    };
+    socket.onerror = () => {};
   }
-
-  private scheduleReconnect() {
-    if (this.closed) return;
-    const jitter = 0.5 + Math.random() * 0.5;
-    setTimeout(() => {
-      this.doConnect();
-    }, this.reconnectDelay * jitter);
-    this.reconnectDelay = Math.min(this.reconnectDelay * 2, this.maxReconnectDelay);
-  }
-
   disconnect() {
-    this.closed = true;
-    this.ws?.close();
+    this.stopped = true;
+    this.phase = 'closed';
+    if (this.timer) clearTimeout(this.timer);
+    if (this.authTimer) clearTimeout(this.authTimer);
+    const socket = this.ws;
     this.ws = null;
+    socket?.close();
+    this.statuses.forEach((handler) => handler(false));
   }
-
-  send(type: string, payload: Record<string, unknown>) {
-    if (this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ type, payload }));
-    }
+  send<T extends WebRequest['type']>(
+    type: T,
+    payload: Extract<WebRequest, { type: T }>['payload'],
+  ): boolean {
+    if (this.phase !== 'ready' || this.ws?.readyState !== WebSocket.OPEN) return false;
+    this.ws.send(JSON.stringify({ type, payload }));
+    return true;
   }
-
-  on(type: string, handler: MessageHandler) {
-    if (!this.handlers.has(type)) {
-      this.handlers.set(type, new Set());
-    }
-    this.handlers.get(type)!.add(handler);
-    return () => this.handlers.get(type)?.delete(handler);
+  on<T extends WebEvent['type']>(type: T, handler: (payload: Payload<T>) => void) {
+    if (!this.handlers.has(type)) this.handlers.set(type, new Set());
+    this.handlers.get(type)!.add(handler as Handler);
+    return () => {
+      this.handlers.get(type)?.delete(handler as Handler);
+    };
   }
-
-  onStatus(handler: StatusHandler) {
-    this.statusHandlers.add(handler);
-    return () => this.statusHandlers.delete(handler);
-  }
-
-  private notifyStatus(connected: boolean) {
-    this.statusHandlers.forEach((h) => h(connected));
+  onStatus(handler: (ready: boolean) => void) {
+    this.statuses.add(handler);
+    return () => {
+      this.statuses.delete(handler);
+    };
   }
 }

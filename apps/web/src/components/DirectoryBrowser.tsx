@@ -1,5 +1,5 @@
+import { acquireConnection } from '../api/connection';
 import { useEffect, useRef, useState, useCallback } from 'react';
-import { getConfig } from '../config';
 import { WebSocketClient } from '../api/ws';
 import { useAuthStore } from '../stores/authStore';
 import { useI18n } from '../i18n';
@@ -17,9 +17,17 @@ interface DirectoryBrowserProps {
   onClose: () => void;
 }
 
-export function DirectoryBrowser({ deviceId, initialPath, onSelect, onClose }: DirectoryBrowserProps) {
+export function DirectoryBrowser({
+  deviceId,
+  initialPath,
+  onSelect,
+  onClose,
+}: DirectoryBrowserProps) {
   const { t } = useI18n();
   const token = useAuthStore((s) => s.token);
+  const currentPathRef = useRef(initialPath || '');
+  const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const requestIdRef = useRef<string | null>(null);
   const [currentPath, setCurrentPath] = useState(initialPath || '');
   const [entries, setEntries] = useState<DirectoryEntry[]>([]);
   const [loading, setLoading] = useState(true);
@@ -28,11 +36,22 @@ export function DirectoryBrowser({ deviceId, initialPath, onSelect, onClose }: D
   const wsRef = useRef<WebSocketClient | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
 
-  const requestListing = useCallback((ws: WebSocketClient, path: string) => {
-    setLoading(true);
-    setError(null);
-    ws.send('list_directory', { device_id: deviceId, path });
-  }, [deviceId]);
+  const requestListing = useCallback(
+    (ws: WebSocketClient, path: string) => {
+      currentPathRef.current = path;
+      if (timeoutRef.current) clearTimeout(timeoutRef.current);
+      setLoading(true);
+      setError(null);
+      const request_id = crypto.randomUUID();
+      requestIdRef.current = request_id;
+      ws.send('list_directory', { device_id: deviceId, path, request_id });
+      timeoutRef.current = setTimeout(() => {
+        setError('Directory request timed out. Try again.');
+        setLoading(false);
+      }, 30_000);
+    },
+    [deviceId],
+  );
 
   useEffect(() => {
     if (!token) {
@@ -41,11 +60,13 @@ export function DirectoryBrowser({ deviceId, initialPath, onSelect, onClose }: D
       return;
     }
 
-    const cfg = getConfig();
-    const ws = new WebSocketClient(cfg.wsBaseUrl, token);
+    const lease = acquireConnection(token);
+    const ws = lease.client;
     wsRef.current = ws;
 
     const unsub = ws.on('directory_list', (payload) => {
+      if (payload.request_id !== requestIdRef.current) return;
+      if (timeoutRef.current) clearTimeout(timeoutRef.current);
       const data = payload as { path?: string; entries?: DirectoryEntry[]; error?: string };
       if (data.error) {
         setError(data.error);
@@ -59,50 +80,68 @@ export function DirectoryBrowser({ deviceId, initialPath, onSelect, onClose }: D
       setLoading(false);
     });
 
-    ws.connect(() => {
+    const unsubReady = ws.onReady(() => {
       // On first connect, request the initial path
-      requestListing(ws, initialPath || '');
+      requestListing(ws, currentPathRef.current);
     });
 
+    const unsubError = ws.on('error', (payload) => {
+      if (payload.request_id !== requestIdRef.current) return;
+      if (timeoutRef.current) clearTimeout(timeoutRef.current);
+      setError(payload.message);
+      setLoading(false);
+    });
     return () => {
+      if (timeoutRef.current) clearTimeout(timeoutRef.current);
+      unsubError();
       unsub();
-      ws.disconnect();
+      unsubReady();
+      lease.release();
       wsRef.current = null;
     };
   }, [token, deviceId, initialPath, requestListing]);
 
-  const navigateTo = useCallback((newPath: string) => {
-    if (wsRef.current) {
-      requestListing(wsRef.current, newPath);
-    }
-  }, [requestListing]);
+  const navigateTo = useCallback(
+    (newPath: string) => {
+      if (wsRef.current) {
+        requestListing(wsRef.current, newPath);
+      }
+    },
+    [requestListing],
+  );
 
-  const handleEntryClick = useCallback((entry: DirectoryEntry) => {
-    if (entry.name === '..') {
-      // Go to parent directory
-      const parent = currentPath.substring(0, currentPath.lastIndexOf('/')) || '/';
-      // Handle Windows paths
-      const winParent = currentPath.endsWith('\\')
-        ? currentPath.substring(0, currentPath.length - 1)
-        : currentPath.includes('\\')
-          ? currentPath.substring(0, Math.max(currentPath.lastIndexOf('\\'), currentPath.lastIndexOf(':') + 2))
-          : parent;
-      navigateTo(currentPath.includes('\\') ? winParent : parent);
-    } else if (entry.is_dir) {
-      const separator = currentPath.includes('\\') ? '\\' : '/';
-      const newPath = currentPath.endsWith(separator)
-        ? `${currentPath}${entry.name}`
-        : `${currentPath}${separator}${entry.name}`;
-      navigateTo(newPath);
-    } else {
-      // Select file directly
-      const separator = currentPath.includes('\\') ? '\\' : '/';
-      const filePath = currentPath.endsWith(separator)
-        ? `${currentPath}${entry.name}`
-        : `${currentPath}${separator}${entry.name}`;
-      setSelectedPath(filePath);
-    }
-  }, [currentPath, navigateTo]);
+  const handleEntryClick = useCallback(
+    (entry: DirectoryEntry) => {
+      if (entry.name === '..') {
+        // Go to parent directory
+        const parent = currentPath.substring(0, currentPath.lastIndexOf('/')) || '/';
+        // Handle Windows paths
+        const winParent = currentPath.endsWith('\\')
+          ? currentPath.substring(0, currentPath.length - 1)
+          : currentPath.includes('\\')
+            ? currentPath.substring(
+                0,
+                Math.max(currentPath.lastIndexOf('\\'), currentPath.lastIndexOf(':') + 2),
+              )
+            : parent;
+        navigateTo(currentPath.includes('\\') ? winParent : parent);
+      } else if (entry.is_dir) {
+        const separator = currentPath.includes('\\') ? '\\' : '/';
+        const newPath = currentPath.endsWith(separator)
+          ? `${currentPath}${entry.name}`
+          : `${currentPath}${separator}${entry.name}`;
+        navigateTo(newPath);
+      } else {
+        // Select file directly
+        const separator = currentPath.includes('\\') ? '\\' : '/';
+        const filePath = currentPath.endsWith(separator)
+          ? `${currentPath}${entry.name}`
+          : `${currentPath}${separator}${entry.name}`;
+        setSelectedPath(filePath);
+      }
+    },
+    [currentPath, navigateTo],
+  );
 
   const handleSelect = useCallback(() => {
     if (selectedPath) {
@@ -112,13 +151,16 @@ export function DirectoryBrowser({ deviceId, initialPath, onSelect, onClose }: D
     }
   }, [selectedPath, currentPath, onSelect]);
 
-  const handleKeyDown = useCallback((e: React.KeyboardEvent) => {
-    if (e.key === 'Escape') {
-      onClose();
-    } else if (e.key === 'Enter' && selectedPath) {
-      handleSelect();
-    }
-  }, [onClose, handleSelect, selectedPath]);
+  const handleKeyDown = useCallback(
+    (e: React.KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onClose();
+      } else if (e.key === 'Enter' && selectedPath) {
+        handleSelect();
+      }
+    },
+    [onClose, handleSelect, selectedPath],
+  );
 
   useEffect(() => {
     // Focus the container for keyboard events
@@ -141,7 +183,9 @@ export function DirectoryBrowser({ deviceId, initialPath, onSelect, onClose }: D
         justifyContent: 'center',
         zIndex: 1000,
       }}
-      onClick={(e) => { if (e.target === e.currentTarget) onClose(); }}
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
     >
       <div
         ref={containerRef}
@@ -159,13 +203,15 @@ export function DirectoryBrowser({ deviceId, initialPath, onSelect, onClose }: D
         }}
       >
         {/* Header */}
-        <div style={{
-          padding: '0.85rem 1rem',
-          borderBottom: '1px solid #0f3460',
-          color: '#e0e0e0',
-          fontSize: '0.9rem',
-          fontWeight: 600,
-        }}>
+        <div
+          style={{
+            padding: '0.85rem 1rem',
+            borderBottom: '1px solid #0f3460',
+            color: '#e0e0e0',
+            fontSize: '0.9rem',
+            fontWeight: 600,
+          }}
+        >
           {t('directoryBrowser')}
         </div>
 
@@ -200,36 +246,42 @@ export function DirectoryBrowser({ deviceId, initialPath, onSelect, onClose }: D
 
         {/* Error state */}
         {error && (
-          <div style={{
-            padding: '0.6rem 1rem',
-            color: '#e74c3c',
-            fontSize: '0.8rem',
-            textAlign: 'center',
-          }}>
+          <div
+            style={{
+              padding: '0.6rem 1rem',
+              color: '#e74c3c',
+              fontSize: '0.8rem',
+              textAlign: 'center',
+            }}
+          >
             {error}
           </div>
         )}
 
         {/* Loading */}
         {loading && (
-          <div style={{
-            padding: '2rem',
-            textAlign: 'center',
-            color: '#666',
-            fontSize: '0.85rem',
-          }}>
+          <div
+            style={{
+              padding: '2rem',
+              textAlign: 'center',
+              color: '#666',
+              fontSize: '0.85rem',
+            }}
+          >
             {t('loading')}
           </div>
         )}
 
         {/* Directory entries */}
         {!loading && !error && (
-          <div style={{
-            flex: 1,
-            overflow: 'auto',
-            padding: '0.25rem 0',
-            minHeight: 0,
-          }}>
+          <div
+            style={{
+              flex: 1,
+              overflow: 'auto',
+              padding: '0.25rem 0',
+              minHeight: 0,
+            }}
+          >
             {/* Parent directory entry */}
             {!isRoot && (
               <div
@@ -266,22 +318,26 @@ export function DirectoryBrowser({ deviceId, initialPath, onSelect, onClose }: D
                   <span style={{ marginRight: '0.5rem', flexShrink: 0 }}>
                     {entry.is_dir ? '📁' : '📄'}
                   </span>
-                  <span style={{
-                    color: entry.is_dir ? '#e0e0e0' : '#999',
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    whiteSpace: 'nowrap',
-                  }}>
+                  <span
+                    style={{
+                      color: entry.is_dir ? '#e0e0e0' : '#999',
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
                     {entry.name}
                   </span>
                   {!entry.is_dir && entry.size !== undefined && (
-                    <span style={{
-                      marginLeft: 'auto',
-                      color: '#666',
-                      fontSize: '0.75rem',
-                      flexShrink: 0,
-                      paddingLeft: '0.5rem',
-                    }}>
+                    <span
+                      style={{
+                        marginLeft: 'auto',
+                        color: '#666',
+                        fontSize: '0.75rem',
+                        flexShrink: 0,
+                        paddingLeft: '0.5rem',
+                      }}
+                    >
                       {formatSize(entry.size)}
                     </span>
                   )}
@@ -290,7 +346,14 @@ export function DirectoryBrowser({ deviceId, initialPath, onSelect, onClose }: D
             })}
 
             {entries.length === 0 && (
-              <div style={{ padding: '1.5rem', textAlign: 'center', color: '#666', fontSize: '0.85rem' }}>
+              <div
+                style={{
+                  padding: '1.5rem',
+                  textAlign: 'center',
+                  color: '#666',
+                  fontSize: '0.85rem',
+                }}
+              >
                 {t('directoryEmpty')}
               </div>
             )}
@@ -298,13 +361,15 @@ export function DirectoryBrowser({ deviceId, initialPath, onSelect, onClose }: D
         )}
 
         {/* Footer actions */}
-        <div style={{
-          padding: '0.6rem 1rem',
-          borderTop: '1px solid #0f3460',
-          display: 'flex',
-          gap: '0.5rem',
-          justifyContent: 'flex-end',
-        }}>
+        <div
+          style={{
+            padding: '0.6rem 1rem',
+            borderTop: '1px solid #0f3460',
+            display: 'flex',
+            gap: '0.5rem',
+            justifyContent: 'flex-end',
+          }}
+        >
           <button
             onClick={onClose}
             style={{

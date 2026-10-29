@@ -8,6 +8,7 @@ on:
       - 'apps/web/**'
       - 'apps/client/Cargo.toml'
       - 'package/shared-types/**'
+      - 'package/protocol/**'
       - 'pnpm-lock.yaml'
       - 'pnpm-workspace.yaml'
       - 'package.json'
@@ -34,10 +35,7 @@ jobs:
         run: pnpm install --frozen-lockfile
 
       - name: Build
-        run: |
-          VERSION=$(grep '^version' apps/client/Cargo.toml | head -1 | cut -d'"' -f2)
-          export VITE_CLIENT_VERSION="$VERSION"
-          pnpm build
+        run: pnpm build
         env:
           VITE_BASE_URL: /remote_claude
 

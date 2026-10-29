@@ -1,42 +1,39 @@
-use axum::{routing::{delete, get}, Json, Router};
-use serde::Serialize;
+use axum::{
+    routing::{delete, get},
+    Json, Router,
+};
+
 use std::collections::HashSet;
 use std::sync::Arc;
-use tokio::sync::RwLock;
 
 use crate::auth::extractor::AuthUser;
 use crate::error::AppError;
 use crate::ws::AppState;
 
-pub fn router() -> Router<Arc<RwLock<AppState>>> {
+pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/", get(list_devices))
         .route("/{id}", delete(delete_device))
 }
 
-#[derive(Serialize)]
-pub struct DeviceResponse {
-    pub id: String,
-    pub name: String,
-    pub version: String,
-    pub online: bool,
-    pub busy: bool,
-    pub last_seen: i64,
-    pub user_id: String,
-    pub username: String,
-}
+pub use remote_claude_protocol::DeviceResponse;
 
 async fn list_devices(
-    state: axum::extract::State<Arc<RwLock<AppState>>>,
+    state: axum::extract::State<Arc<AppState>>,
     user: AuthUser,
-) -> Json<Vec<DeviceResponse>> {
-    let state = state.read().await;
+) -> Result<Json<Vec<DeviceResponse>>, AppError> {
+    let state = &state;
 
     // Every user only sees their own devices
-    let store_devices = state.store.list_devices(Some(&user.user_id)).await;
+    let store_devices = state.store.list_devices(Some(&user.user_id)).await?;
 
-    let online_ids: HashSet<String> = state.client_hub.list_online().await
-        .into_iter().map(|e| e.id).collect();
+    let online_ids: HashSet<String> = state
+        .client_hub
+        .list_online()
+        .await
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
 
     let mut result = Vec::with_capacity(store_devices.len());
     for d in store_devices {
@@ -53,25 +50,27 @@ async fn list_devices(
         });
     }
 
-    Json(result)
+    Ok(Json(result))
 }
 
 async fn delete_device(
-    state: axum::extract::State<Arc<RwLock<AppState>>>,
+    state: axum::extract::State<Arc<AppState>>,
     user: AuthUser,
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    let state = state.read().await;
+    let state = &state;
 
-    // Kick and unregister from hub if online
-    state.client_hub.kick_and_unregister(&id).await;
-
-    // Delete only if it belongs to the current user (single query)
-    state
+    if !state
         .store
-        .delete_user_device(&id, &user.user_id)
-        .await
-        .map_err(|_| AppError::Forbidden("not your device".into()))?;
+        .device_belongs_to_user(&id, &user.user_id)
+        .await?
+    {
+        return Err(AppError::Forbidden("not your device".into()));
+    }
+    state
+        .session_service()
+        .remove_device(&id, Some(&user.user_id))
+        .await?;
 
     Ok(Json(serde_json::json!({ "message": "device deleted" })))
 }

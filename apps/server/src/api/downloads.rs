@@ -7,27 +7,18 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::sync::RwLock;
 
 use crate::error::AppError;
 use crate::ws::AppState;
 
-#[derive(Serialize)]
-pub struct DownloadFileInfo {
-    pub filename: String,
-    pub size: u64,
-    pub modified: String,
-    pub platform: Option<String>,
-    pub arch: Option<String>,
-    pub version: Option<String>,
-}
+pub use remote_claude_protocol::DownloadFileInfo;
 
 #[derive(Serialize)]
 pub struct DownloadListResponse {
     pub files: Vec<DownloadFileInfo>,
 }
 
-pub fn router() -> Router<Arc<RwLock<AppState>>> {
+pub fn router() -> Router<Arc<AppState>> {
     // Installers on new devices have no browser session. Only download assets
     // are public; device registration still requires a client token.
     Router::new()
@@ -38,10 +29,10 @@ pub fn router() -> Router<Arc<RwLock<AppState>>> {
 
 /// GET /api/downloads/sizes — returns filename → size mapping for all client binaries.
 async fn download_sizes(
-    State(state): State<Arc<RwLock<AppState>>>,
+    State(state): State<Arc<AppState>>,
 ) -> Result<Json<HashMap<String, u64>>, AppError> {
     let config = {
-        let s = state.read().await;
+        let s = &state;
         s.config.downloads_dir.clone()
     };
 
@@ -60,8 +51,7 @@ async fn download_sizes(
         .await
         .map_err(|e| AppError::Internal(format!("failed to read entry: {}", e)))?
     {
-        let metadata = entry
-            .metadata()
+        let metadata = tokio::fs::symlink_metadata(entry.path())
             .await
             .map_err(|e| AppError::Internal(format!("failed to get metadata: {}", e)))?;
 
@@ -76,10 +66,10 @@ async fn download_sizes(
 
 /// GET /api/downloads — list available client binaries
 async fn list_downloads(
-    State(state): State<Arc<RwLock<AppState>>>,
+    State(state): State<Arc<AppState>>,
 ) -> Result<Json<DownloadListResponse>, AppError> {
     let config = {
-        let s = state.read().await;
+        let s = &state;
         s.config.downloads_dir.clone()
     };
 
@@ -98,8 +88,7 @@ async fn list_downloads(
         .await
         .map_err(|e| AppError::Internal(format!("failed to read entry: {}", e)))?
     {
-        let metadata = entry
-            .metadata()
+        let metadata = tokio::fs::symlink_metadata(entry.path())
             .await
             .map_err(|e| AppError::Internal(format!("failed to get metadata: {}", e)))?;
 
@@ -136,10 +125,10 @@ async fn list_downloads(
 /// GET /api/downloads/{filename} — download a client binary
 async fn download_file(
     Path(filename): Path<String>,
-    State(state): State<Arc<RwLock<AppState>>>,
+    State(state): State<Arc<AppState>>,
 ) -> Result<Response, AppError> {
     let config = {
-        let s = state.read().await;
+        let s = &state;
         s.config.downloads_dir.clone()
     };
 
@@ -156,7 +145,7 @@ async fn download_file(
         return Err(AppError::NotFound("file not found".into()));
     }
 
-    let data = tokio::fs::read(&file_path)
+    let file = tokio::fs::File::open(&file_path)
         .await
         .map_err(|e| AppError::Internal(format!("failed to read file: {}", e)))?;
 
@@ -180,10 +169,20 @@ async fn download_file(
     );
     headers.insert(
         header::CONTENT_LENGTH,
-        data.len().to_string().parse().unwrap(),
+        file.metadata()
+            .await
+            .map_err(|e| AppError::Internal(e.to_string()))?
+            .len()
+            .to_string()
+            .parse()
+            .unwrap(),
     );
 
-    Ok((headers, data).into_response())
+    Ok((
+        headers,
+        axum::body::Body::from_stream(tokio_util::io::ReaderStream::new(file)),
+    )
+        .into_response())
 }
 
 fn is_valid_filename(filename: &str) -> bool {
@@ -268,8 +267,7 @@ mod tests {
             allowed_origin: String::new(),
             downloads_dir: dir.0.to_string_lossy().into_owned(),
         };
-        let state = Arc::new(RwLock::new(AppState {
-            jwt_secret: Arc::new(config.jwt_secret.clone()),
+        let state = Arc::new(AppState {
             store: crate::store::SqliteStore::new(&config.database_url)
                 .await
                 .unwrap(),
@@ -279,8 +277,10 @@ mod tests {
             login_rate_limiter: LoginRateLimiter::new(10, 300),
             ws_rate_limiter: Arc::new(LoginRateLimiter::new(30, 60)),
             register_rate_limiter: Arc::new(LoginRateLimiter::new(5, 60)),
-            pending_dir_requests: Arc::new(std::sync::Mutex::new(HashMap::new())),
-        }));
+            pending_dir_requests: crate::ws::requests::RequestBroker::default(),
+            shutdown: tokio_util::sync::CancellationToken::new(),
+            tasks: tokio_util::task::TaskTracker::new(),
+        });
         (crate::api::router().with_state(state), dir)
     }
 

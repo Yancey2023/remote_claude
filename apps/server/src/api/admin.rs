@@ -6,7 +6,6 @@ use axum::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::Arc;
-use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::auth::extractor::AuthUser;
@@ -15,7 +14,7 @@ use crate::error::AppError;
 use crate::models::{User, UserRole};
 use crate::ws::AppState;
 
-pub fn router() -> Router<Arc<RwLock<AppState>>> {
+pub fn router() -> Router<Arc<AppState>> {
     Router::new()
         .route("/users", get(list_users).post(create_user))
         .route("/users/{id}", delete(delete_user))
@@ -28,20 +27,9 @@ pub fn router() -> Router<Arc<RwLock<AppState>>> {
         .route("/tokens", post(generate_token))
 }
 
-#[derive(Deserialize)]
-pub struct CreateUserRequest {
-    pub username: String,
-    pub password: String,
-}
+pub use remote_claude_protocol::CreateUserRequest;
 
-#[derive(Serialize)]
-pub struct UserResponse {
-    pub id: String,
-    pub username: String,
-    pub role: String,
-    pub enabled: bool,
-    pub created_at: i64,
-}
+pub use remote_claude_protocol::UserResponse;
 
 fn require_admin(user: &AuthUser) -> Result<(), AppError> {
     if !user.is_admin() {
@@ -51,12 +39,12 @@ fn require_admin(user: &AuthUser) -> Result<(), AppError> {
 }
 
 async fn list_users(
-    state: axum::extract::State<Arc<RwLock<AppState>>>,
+    state: axum::extract::State<Arc<AppState>>,
     user: AuthUser,
 ) -> Result<Json<Vec<UserResponse>>, AppError> {
     require_admin(&user)?;
-    let state = state.read().await;
-    let users = state.store.list_users().await;
+    let state = &state;
+    let users = state.store.list_users().await?;
     Ok(Json(
         users
             .into_iter()
@@ -72,7 +60,7 @@ async fn list_users(
 }
 
 async fn create_user(
-    state: axum::extract::State<Arc<RwLock<AppState>>>,
+    state: axum::extract::State<Arc<AppState>>,
     user: AuthUser,
     Json(req): Json<CreateUserRequest>,
 ) -> Result<Json<UserResponse>, AppError> {
@@ -88,8 +76,9 @@ async fn create_user(
         return Err(AppError::BadRequest("input too long".into()));
     }
 
-    let hash = password::hash_password(&req.password)
-        .map_err(|e| AppError::Internal(e))?;
+    let hash = password::hash_password_async(req.password.clone())
+        .await
+        .map_err(AppError::from)?;
 
     let new_user = User::new(
         Uuid::new_v4().to_string(),
@@ -106,29 +95,25 @@ async fn create_user(
         created_at: new_user.created_at,
     };
 
-    let state = state.read().await;
+    let state = &state;
     state
         .store
         .create_user(new_user)
         .await
-        .map_err(|e| AppError::Conflict(e))?;
+        .map_err(AppError::from)?;
 
     Ok(Json(resp))
 }
 
 async fn delete_user(
-    state: axum::extract::State<Arc<RwLock<AppState>>>,
+    state: axum::extract::State<Arc<AppState>>,
     user: AuthUser,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_admin(&user)?;
 
-    let state = state.read().await;
-    state
-        .store
-        .delete_user(&id)
-        .await
-        .map_err(|e| AppError::NotFound(e))?;
+    let state = &state;
+    state.store.delete_user(&id).await.map_err(AppError::from)?;
 
     Ok(Json(serde_json::json!({ "message": "user deleted" })))
 }
@@ -139,27 +124,19 @@ pub struct ToggleStatusRequest {
 }
 
 async fn toggle_user_status(
-    state: axum::extract::State<Arc<RwLock<AppState>>>,
+    state: axum::extract::State<Arc<AppState>>,
     user: AuthUser,
     Path(id): Path<String>,
     Json(req): Json<ToggleStatusRequest>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_admin(&user)?;
 
-    let state = state.read().await;
-    let mut u = state
-        .store
-        .get_user(&id)
-        .await
-        .ok_or(AppError::NotFound("user not found".into()))?;
+    let state = &state;
+    state.store.set_user_enabled(&id, req.enabled).await?;
 
-    u.enabled = req.enabled;
-    state
-        .store
-        .update_user(u)
-        .await
-        .map_err(|e| AppError::Internal(e))?;
-
+    if !req.enabled {
+        state.web_hub.disconnect_user(&id).await;
+    }
     Ok(Json(serde_json::json!({ "message": "status updated" })))
 }
 
@@ -171,7 +148,7 @@ pub struct ResetPasswordRequest {
 }
 
 async fn reset_user_password(
-    state: axum::extract::State<Arc<RwLock<AppState>>>,
+    state: axum::extract::State<Arc<AppState>>,
     user: AuthUser,
     Path(id): Path<String>,
     Json(req): Json<ResetPasswordRequest>,
@@ -179,62 +156,51 @@ async fn reset_user_password(
     require_admin(&user)?;
 
     if req.new_password.len() < 6 {
-        return Err(AppError::BadRequest("password must be at least 6 characters".into()));
+        return Err(AppError::BadRequest(
+            "password must be at least 6 characters".into(),
+        ));
     }
     if req.new_password.len() > 256 {
         return Err(AppError::BadRequest("password too long".into()));
     }
 
-    let state = state.read().await;
-    let mut db_user = state
+    let state = &state;
+    let _db_user = state
         .store
         .get_user(&id)
-        .await
+        .await?
         .ok_or(AppError::NotFound("user not found".into()))?;
 
-    let hash = password::hash_password(&req.new_password)
-        .map_err(|e| AppError::Internal(e))?;
-
-    db_user.password_hash = hash;
-    state
-        .store
-        .update_user(db_user)
+    let hash = password::hash_password_async(req.new_password.clone())
         .await
-        .map_err(|e| AppError::Internal(e))?;
-    state
-        .store
-        .increment_token_version(&id)
-        .await
-        .map_err(|e| AppError::Internal(e))?;
+        .map_err(AppError::from)?;
 
-    Ok(Json(serde_json::json!({ "message": "password reset successfully" })))
+    state.store.update_password(&id, &hash).await?;
+    state.web_hub.disconnect_user(&id).await;
+    Ok(Json(
+        serde_json::json!({ "message": "password reset successfully" }),
+    ))
 }
 
 // ── Device Management ──
 
-#[derive(Serialize)]
-pub struct AdminDeviceResponse {
-    pub id: String,
-    pub name: String,
-    pub version: String,
-    pub online: bool,
-    pub busy: bool,
-    pub last_seen: i64,
-    pub user_id: String,
-    pub username: String,
-    pub registered_at: i64,
-}
+pub use remote_claude_protocol::AdminDeviceResponse;
 
 async fn list_all_devices(
-    state: axum::extract::State<Arc<RwLock<AppState>>>,
+    state: axum::extract::State<Arc<AppState>>,
     user: AuthUser,
 ) -> Result<Json<Vec<AdminDeviceResponse>>, AppError> {
     require_admin(&user)?;
 
-    let state = state.read().await;
-    let store_devices = state.store.list_devices(None).await;
-    let online_ids: HashSet<String> = state.client_hub.list_online().await
-        .into_iter().map(|e| e.id).collect();
+    let state = &state;
+    let store_devices = state.store.list_devices(None).await?;
+    let online_ids: HashSet<String> = state
+        .client_hub
+        .list_online()
+        .await
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
 
     let mut result = Vec::with_capacity(store_devices.len());
     for d in store_devices {
@@ -256,63 +222,33 @@ async fn list_all_devices(
 }
 
 async fn admin_delete_device(
-    state: axum::extract::State<Arc<RwLock<AppState>>>,
+    state: axum::extract::State<Arc<AppState>>,
     user: AuthUser,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
     require_admin(&user)?;
 
-    let state = state.read().await;
+    let state = &state;
 
-    // If device is online, kick and unregister it
-    state.client_hub.kick_and_unregister(&id).await;
-
-    state
-        .store
-        .delete_device(&id)
-        .await
-        .map_err(|e| AppError::NotFound(e))?;
+    state.session_service().remove_device(&id, None).await?;
 
     Ok(Json(serde_json::json!({ "message": "device deleted" })))
 }
 
 // ── Session Management ──
 
-#[derive(Serialize)]
-pub struct AdminSessionResponse {
-    pub id: String,
-    pub device_id: String,
-    pub device_name: Option<String>,
-    pub user_id: String,
-    pub username: String,
-    pub created_at: i64,
-    pub closed: bool,
-    pub cwd: Option<String>,
-    pub active: bool,
-}
+pub use remote_claude_protocol::AdminSessionResponse;
 
-#[derive(Serialize)]
-pub struct SessionDetailResponse {
-    pub id: String,
-    pub device_id: String,
-    pub device_name: Option<String>,
-    pub user_id: String,
-    pub username: String,
-    pub created_at: i64,
-    pub closed: bool,
-    pub cwd: Option<String>,
-    pub active: bool,
-    pub history: Option<String>,
-}
+pub use remote_claude_protocol::SessionDetailResponse;
 
 async fn list_all_sessions(
-    state: axum::extract::State<Arc<RwLock<AppState>>>,
+    state: axum::extract::State<Arc<AppState>>,
     user: AuthUser,
 ) -> Result<Json<Vec<AdminSessionResponse>>, AppError> {
     require_admin(&user)?;
 
-    let state = state.read().await;
-    let sessions = state.store.list_all_sessions().await;
+    let state = &state;
+    let sessions = state.store.list_all_sessions().await?;
 
     let ids: Vec<String> = sessions.iter().map(|s| s.id.clone()).collect();
     let active_ids = state.web_hub.session_registry.filter_existing(&ids).await;
@@ -337,22 +273,31 @@ async fn list_all_sessions(
 }
 
 async fn get_session_detail(
-    state: axum::extract::State<Arc<RwLock<AppState>>>,
+    state: axum::extract::State<Arc<AppState>>,
     user: AuthUser,
     Path(id): Path<String>,
 ) -> Result<Json<SessionDetailResponse>, AppError> {
     require_admin(&user)?;
 
-    let state = state.read().await;
+    let state = &state;
     let session = state
         .store
         .get_session(&id)
-        .await
+        .await?
         .ok_or(AppError::NotFound("session not found".into()))?;
 
-    let active = state.web_hub.session_registry.get(&session.id).await.is_some();
+    let active = state
+        .web_hub
+        .session_registry
+        .get(&session.id)
+        .await
+        .is_some();
     let history = if active {
-        state.web_hub.session_registry.get_history(&session.id).await
+        state
+            .web_hub
+            .session_registry
+            .get_history(&session.id)
+            .await
     } else {
         None
     };
@@ -378,19 +323,19 @@ pub struct TokenResponse {
 
 /// Generate a one-time registration token for a desktop client.
 async fn generate_token(
-    state: axum::extract::State<Arc<RwLock<AppState>>>,
+    state: axum::extract::State<Arc<AppState>>,
     user: AuthUser,
 ) -> Result<Json<TokenResponse>, AppError> {
     require_admin(&user)?;
 
     let token = Uuid::new_v4().to_string();
 
-    let state = state.read().await;
+    let state = &state;
     state
         .store
         .create_client_token(&token, &user.user_id)
         .await
-        .map_err(|e| AppError::Internal(e))?;
+        .map_err(AppError::from)?;
 
     Ok(Json(TokenResponse { token }))
 }

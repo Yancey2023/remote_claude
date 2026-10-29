@@ -50,6 +50,8 @@ Web UI 默认地址为 `http://localhost:5173`，开发代理连接 `localhost:8
 
 安装包下载无需网页登录，也不需要把登录 JWT 放进命令；设备连接仍需客户端令牌。服务端的 `downloads_dir` 是公开发布目录，请仅放置可公开分发的客户端文件。
 
+配置默认保存在用户的系统配置目录。可以用 `remote-claude-client init` 单独完成设置，用 `remote-claude-client config` 查看配置位置（令牌隐藏），用 `remote-claude-client init --reset` 重新输入名称和令牌。旧版配置会在首次运行时自动迁移并保留设备 ID。
+
 ## Docker
 
 ```bash
@@ -70,6 +72,7 @@ docker run -d --name remote-claude -p 8080:8080 \
 - [部署指南](doc/deployment.md)
 - [REST 与 WebSocket 协议](doc/protocol.md)
 - [架构说明](doc/architecture.md)
+- [重构实施记录](doc/refactoring.md)
 - [完整文档索引](doc/README.md)
 - [变更记录](CHANGELOG.md)
 
